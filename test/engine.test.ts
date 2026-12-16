@@ -291,6 +291,24 @@ test("reloadBoost re-reads files from disk and refreshes matching tabs", async (
   await assert.rejects(() => engine.reloadBoost("no-such-boost"), /no longer exists/);
 });
 
+test("startPick arms the pending pick for both entry paths", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const boost = await engine.newBoostForUrl("https://www.wikipedia.org/wiki/Boost");
+  assert.equal(engine.pendingPick(), null);
+
+  await engine.startPick(boost.id, "style");
+  assert.equal(engine.pendingPick()?.boostId, boost.id);
+  assert.equal(engine.pendingPick()?.mode, "style");
+  assert.ok(fake.scripts.has("boosts-picker"));
+  assert.deepEqual(fake.reloads, ["tab-1"]);
+
+  engine.stopPick();
+  assert.equal(engine.pendingPick(), null);
+  assert.equal(fake.scripts.has("boosts-picker"), false);
+});
+
 test("remove deletes files and registrations", async () => {
   const fake = fakeHost();
   const engine = createEngine(fake.host);

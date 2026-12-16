@@ -507,9 +507,24 @@ export function createEngine(host: Host) {
     return { boost: result.boost, index: result.boost.rules.length - 1 };
   }
 
+  // The pending pick lives in the engine so picks started from the panel
+  // and picks started from commands take the same path. (Previously only
+  // the command path armed the handler, so panel picks were dropped.)
+  let pick: { boostId: string; mode: "zap" | "style"; at: number } | null = null;
+
+  function pendingPick(): { boostId: string; mode: "zap" | "style"; at: number } | null {
+    if (pick && Date.now() - pick.at > 180000) pick = null;
+    return pick;
+  }
+
+  function clearPick(): void {
+    pick = null;
+  }
+
   async function startPick(boostId: string, mode: "zap" | "style"): Promise<{ tabId: string; host: string }> {
     const boost = get(boostId);
     if (!boost) throw new Error("Boost not found.");
+    pick = { boostId, mode, at: Date.now() };
     const tab = host.activeTab();
     if (!tab || !isWebUrl(tab.url)) throw new Error("Open the website in the active tab first.");
     const pattern = boost.matches[0] ?? patternForHost(hostOf(tab.url), true);
@@ -528,6 +543,7 @@ export function createEngine(host: Host) {
   }
 
   function stopPick(): void {
+    pick = null;
     try {
       host.unregisterScript(PICKER_ID);
     } catch {
@@ -646,6 +662,8 @@ export function createEngine(host: Host) {
     addRule,
     startPick,
     stopPick,
+    pendingPick,
+    clearPick,
     reloadMatching,
     reloadBoost,
     importFromArc,

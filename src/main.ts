@@ -8,14 +8,6 @@ import { hostOf, isWebUrl, primaryBoostForUrl, type Rule, type Zap } from "./boo
 import { engine, realHost } from "./instance.ts";
 import { TOPIC_PICK_DONE, TOPIC_PICK_READY, TOPIC_PICK_START, TOPIC_PICKED } from "./picker.ts";
 
-interface PendingPick {
-  boostId: string;
-  mode: "zap" | "style";
-  at: number;
-}
-
-let pendingPick: PendingPick | null = null;
-
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -44,7 +36,6 @@ async function beginPick(mode: "zap" | "style"): Promise<void> {
     return;
   }
   const started = await engine.startPick(boost.id, mode);
-  pendingPick = { boostId: boost.id, mode, at: Date.now() };
   await engine.openPanel();
   await notify(
     mode === "zap" ? "Zap mode" : "Style an element",
@@ -102,8 +93,8 @@ interface PickedPayload {
 }
 
 async function handlePicked(payload: PickedPayload): Promise<void> {
-  if (!pendingPick) return;
-  const boostId = pendingPick.boostId;
+  const boostId = engine.pendingPick()?.boostId ?? (await boostForActiveTab(false))?.id;
+  if (!boostId) return;
   try {
     if (payload.mode === "zap" && typeof payload.selector === "string") {
       const zap: Zap = {
@@ -129,7 +120,6 @@ async function handlePicked(payload: PickedPayload): Promise<void> {
         label: typeof payload.label === "string" ? payload.label : candidates[0],
       };
       await engine.addRule(boostId, rule);
-      pendingPick = null;
       engine.stopPick();
       await engine.openPanel();
       await notify("CSS rule added", "Style that element in the Boosts panel.");
@@ -151,7 +141,8 @@ async function main(): Promise<void> {
 
   message.on((event: { topic: string; payload: unknown }) => {
     if (event.topic === TOPIC_PICK_READY) {
-      if (pendingPick) broadcast(TOPIC_PICK_START, { mode: pendingPick.mode });
+      const pending = engine.pendingPick();
+      if (pending) broadcast(TOPIC_PICK_START, { mode: pending.mode });
       return;
     }
     if (event.topic === TOPIC_PICKED) {
@@ -160,7 +151,6 @@ async function main(): Promise<void> {
     }
     if (event.topic === TOPIC_PICK_DONE) {
       const done = (event.payload ?? {}) as { mode?: string; zapped?: number };
-      pendingPick = null;
       engine.stopPick();
       if (done.mode === "zap") {
         const count = typeof done.zapped === "number" ? done.zapped : 0;
@@ -170,10 +160,8 @@ async function main(): Promise<void> {
   });
 
   setInterval(() => {
-    if (pendingPick && Date.now() - pendingPick.at > 180000) {
-      pendingPick = null;
-      engine.stopPick();
-    }
+    // pendingPick() expires stale picks; make sure the picker script goes too.
+    if (!engine.pendingPick()) engine.stopPick();
   }, 15000);
 }
 
