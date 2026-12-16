@@ -75,10 +75,12 @@ function Btn(props: {
 function Switch(props: { on: boolean; onClick: () => void }) {
   return (
     <div
-      class={`w-9 h-5 rounded-full cursor-pointer shrink-0 flex flex-row items-center px-0.5 ${props.on ? "bg-accent justify-end" : "bg-border justify-start"}`}
+      class={`w-9 h-5 rounded-full cursor-pointer shrink-0 flex flex-row items-center px-0.5 border ${
+        props.on ? "bg-accent border-accent justify-end" : "bg-surface-hover border-border justify-start"
+      }`}
       onClick={props.onClick}
     >
-      <div class="size-4 rounded-full bg-surface" />
+      <div class={`size-4 rounded-full ${props.on ? "bg-accent-foreground" : "bg-foreground"}`} />
     </div>
   );
 }
@@ -136,8 +138,8 @@ function Badge(props: { label: string }) {
 
 function SectionTitle(props: { title: string; hint?: string }) {
   return (
-    <div class="flex flex-row items-baseline gap-2 px-0.5">
-      <div class="text-xs font-semibold text-muted uppercase">{props.title}</div>
+    <div class="flex flex-row items-baseline gap-2 px-0.5 w-full">
+      <div class="text-xs font-semibold text-muted uppercase whitespace-nowrap">{props.title}</div>
       {props.hint ? <div class="text-xs text-muted truncate">{props.hint}</div> : null}
     </div>
   );
@@ -157,7 +159,7 @@ function Divider() {
 }
 
 function Card(props: { children?: unknown }) {
-  return <div class="flex flex-col gap-3 rounded-xl border border-border bg-surface px-3 py-3">{props.children as never}</div>;
+  return <div class="flex flex-col gap-3 w-full rounded-xl border border-border bg-surface px-3 py-3">{props.children as never}</div>;
 }
 
 // ---------- panel ----------
@@ -177,6 +179,11 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
   const [hexDraft, setHexDraft] = cx.useState<string>("");
   const [declDraft, setDeclDraft] = cx.useState<string>("");
   const [dirDraft, setDirDraft] = cx.useState<string>("");
+  const [listOpen, setListOpen] = cx.useState<boolean>(true);
+  const [geom, setGeom] = cx.useState<{ x: number; y: number; w: number; h: number }>(
+    () => engine.settings().popGeom ?? { x: 12, y: 12, w: 384, h: 600 },
+  );
+  const dragRef = cx.useRef<{ mode: "move" | "resize"; sx: number; sy: number; x0: number; y0: number; w0: number; h0: number } | null>(null);
   const wired = cx.useRef<boolean>(false);
   const wiringGen = cx.useRef<number>(0);
   const lastTick = cx.useRef<number>(0);
@@ -322,6 +329,8 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
       lastHostRef.current = tabHost;
       if (tabHost && tab) {
         const primary = primaryBoostForUrl(boosts, tab.url);
+        // Working on a site: keep its editor front and center, list tucked away.
+        setTimeout(() => setListOpen(!primary), 0);
         if (primary && primary.id !== selectedRef.current) {
           setTimeout(() => selectBoost(primary), 0);
         }
@@ -366,14 +375,42 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
     ...(boost.rules.length > 0 ? [`${boost.rules.length} rule${boost.rules.length === 1 ? "" : "s"}`] : []),
   ];
 
+  const dragStart = (mode: "move" | "resize") => (payload: { x: number; y: number }) => {
+    if (!popped) return;
+    dragRef.current = { mode, sx: payload.x, sy: payload.y, x0: geom.x, y0: geom.y, w0: geom.w, h0: geom.h };
+  };
+  const dragMove = (payload: { x: number; y: number }) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const dx = payload.x - drag.sx;
+    const dy = payload.y - drag.sy;
+    if (drag.mode === "move") {
+      setGeom({ ...geom, x: Math.max(0, drag.x0 + dx), y: Math.max(0, drag.y0 + dy) });
+    } else {
+      setGeom({
+        ...geom,
+        w: Math.min(720, Math.max(300, drag.w0 + dx)),
+        h: Math.min(1000, Math.max(320, drag.h0 + dy)),
+      });
+    }
+  };
+  const dragEnd = () => {
+    if (!dragRef.current) return;
+    dragRef.current = null;
+    void engine.setPopGeom(geom);
+  };
+
   const header = (
     <div class="relative shrink-0">
       <LiquidGlass radius={0} />
-      <div class="relative flex flex-col gap-2 px-3 py-3 border-b border-border">
+      <div class="relative flex flex-col gap-2 px-3 py-2 border-b border-border">
         <div class="flex flex-row items-center gap-2">
-          <div class="flex flex-col flex-1 min-w-0">
-            <div class="text-base font-semibold">Boosts</div>
-            <div class="text-xs text-muted">
+          <div
+            class={`flex flex-row items-baseline gap-2 flex-1 min-w-0 ${popped ? "cursor-move" : ""}`}
+            onMouseDown={dragStart("move")}
+          >
+            <div class="text-base font-semibold whitespace-nowrap">Boosts</div>
+            <div class="text-xs text-muted whitespace-nowrap truncate">
               {onCount} on · {boosts.length} of {LIMITS.MAX_BOOSTS}
             </div>
           </div>
@@ -400,17 +437,18 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
             <Btn label="Close" onClick={() => void engine.closePanel()} />
           )}
         </div>
-        <SwitchRow
-          label="All boosts off"
-          hint={allOff ? "Nothing is injected anywhere" : "Kill switch — pauses every boost"}
-          on={allOff}
-          onClick={() => {
-            void engine.setAllOff(!allOff).then(() => {
-              refreshList(engine.list());
-              say(allOff ? "Boosts are back on." : "All Boosts are off. Nothing is injected.");
-            });
-          }}
-        />
+        <div class="flex flex-row items-center gap-2">
+          <div class="text-xs flex-1">All boosts off</div>
+          <Switch
+            on={allOff}
+            onClick={() => {
+              void engine.setAllOff(!allOff).then(() => {
+                refreshList(engine.list());
+                say(allOff ? "Boosts are back on." : "All Boosts are off. Nothing is injected.");
+              });
+            }}
+          />
+        </div>
         <TextInput value={search} placeholder="Search boosts by name or site…" onChange={(value: string) => setSearch(value)} />
         {status.text ? (
           <div class="flex flex-row items-center gap-2">
@@ -418,14 +456,13 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
             <div class={`text-xs ${status.kind === "error" ? "text-danger" : "text-muted"}`}>{status.text}</div>
           </div>
         ) : null}
-        {!popped ? <div class="text-xs text-muted">Close hides this panel; reopen with ⇧⌘B or “Boosts: Toggle Panel”.</div> : null}
       </div>
     </div>
   );
 
   const body = (
-    <div class="flex-1 min-h-0 overflow-y-scroll px-3 py-3 flex flex-col gap-4">
-      <div class="flex flex-col gap-2">
+    <div class="flex-1 min-h-0 overflow-y-scroll px-3 py-3 flex flex-col gap-3">
+      <div class="flex flex-col gap-2 w-full">
         <SectionTitle title="This site" hint={tabHost || "open a website to boost it"} />
         <Card>
           {tab && isWebUrl(tab.url) ? (
@@ -437,7 +474,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
               </div>
             </div>
           ) : (
-            <div class="text-xs text-muted">No web page in the active tab. Open a site, then boost it from here.</div>
+            <div class="text-xs text-muted w-full">No web page in the active tab. Open a site, then boost it from here.</div>
           )}
           {siteBoosts.length === 0 && tab && isWebUrl(tab.url) ? (
             <Btn
@@ -462,7 +499,14 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                 <div class="text-xs font-medium truncate">{boost.name}</div>
                 <div class="text-xs text-muted truncate">{boost.enabled ? "Active on this site" : "Off"}</div>
               </div>
-              <Btn label="Edit" quiet onClick={() => selectBoost(boost)} />
+              <Btn
+                label="Edit"
+                quiet
+                onClick={() => {
+                  selectBoost(boost);
+                  setListOpen(false);
+                }}
+              />
               <Switch
                 on={boost.enabled}
                 onClick={() => void commit({ ...boost, enabled: !boost.enabled }, boost.enabled ? "Boost off for this site." : "Boost on.")}
@@ -472,52 +516,11 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
         </Card>
       </div>
 
-      <div class="flex flex-col gap-2">
-        <SectionTitle title="All boosts" hint="plain files — see Folder below" />
-        <div class="flex flex-col gap-1.5">
-          {filtered.length === 0 ? (
-            <Card>
-              <div class="text-xs text-muted">
-                {search.trim() ? "No boosts match that search." : "No boosts yet. Boost this site above, or import your Arc Boosts below."}
-              </div>
-            </Card>
-          ) : null}
-          {filtered.map((boost) => {
-            const host = patternHost(boost.matches[0] ?? "").replace(/^\*\./, "");
-            const badges = boostBadges(boost);
-            const isSelected = boost.id === selectedId;
-            return (
-              <div
-                key={boost.id}
-                class={`flex flex-row items-center gap-2.5 rounded-xl border px-3 py-2 cursor-pointer ${
-                  isSelected ? "bg-surface-hover border-accent" : "bg-surface border-border hover:bg-surface-hover"
-                }`}
-                onClick={() => selectBoost(boost)}
-              >
-                <Favicon url={`https://${host}`} size={16} />
-                <div class="flex flex-col flex-1 min-w-0 gap-0.5">
-                  <div class="text-sm font-medium truncate">{boost.name}</div>
-                  <div class="text-xs text-muted truncate">{host}</div>
-                  {badges.length > 0 ? (
-                    <div class="flex flex-row flex-wrap gap-1">
-                      {badges.map((badge) => (
-                        <Badge key={badge} label={badge} />
-                      ))}
-                    </div>
-                  ) : null}
-                </div>
-                <Switch on={boost.enabled} onClick={() => void commit({ ...boost, enabled: !boost.enabled })} />
-              </div>
-            );
-          })}
-        </div>
-      </div>
-
       {selected ? (
-        <div class="flex flex-col gap-2">
+        <div class="flex flex-col gap-2 w-full">
           <SectionTitle title="Edit boost" hint={selected.enabled ? "changes apply live" : "turn it on to apply"} />
           <Card>
-            <div class="flex flex-col gap-2">
+            <div class="flex flex-col gap-2 w-full">
               <TextInput
                 key={`${selected.id}-name`}
                 value={nameDraft}
@@ -543,7 +546,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                 }}
               />
               {selected.matches.length > 1 ? (
-                <div class="text-xs text-muted">+{selected.matches.length - 1} more patterns in boost.json</div>
+                <div class="text-xs text-muted w-full">+{selected.matches.length - 1} more patterns in boost.json</div>
               ) : null}
               <SwitchRow
                 label="Include subdomains"
@@ -605,7 +608,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
 
             <Divider />
 
-            <div class="flex flex-col gap-2">
+            <div class="flex flex-col gap-2 w-full">
               <SubHeader title="Color" hint="tint derives the palette, Arc-style" />
               <div class="flex flex-row flex-wrap gap-1.5 items-center">
                 {TINTS.map((tint) =>
@@ -618,7 +621,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                       onClick={() => update({ tint: null })}
                     >
                       <div class="size-6 rounded-full border border-border bg-surface flex flex-row items-center justify-center">
-                        <div class="text-xs text-muted">∅</div>
+                        <div class="text-xs text-muted w-full">∅</div>
                       </div>
                     </div>
                   ) : (
@@ -688,7 +691,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
 
             <Divider />
 
-            <div class="flex flex-col gap-2">
+            <div class="flex flex-col gap-2 w-full">
               <SubHeader title="Type" hint="font, size, and case" />
               <div class="flex flex-row flex-wrap gap-1.5">
                 {FONTS.map((font) => (
@@ -715,7 +718,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
 
             <Divider />
 
-            <div class="flex flex-col gap-2">
+            <div class="flex flex-col gap-2 w-full">
               <SubHeader title="Zap & style" hint="click elements in the page" />
               <div class="flex flex-row gap-1.5">
                 <Btn label={picking === "zap" ? "Zapping…" : "Zap element"} primary={picking === "zap"} onClick={() => void beginPick("zap")} />
@@ -723,7 +726,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
               </div>
               {selected.zaps.length > 0 ? (
                 <div class="flex flex-col gap-1.5">
-                  <div class="text-xs text-muted">Zapped elements — Restore brings one back</div>
+                  <div class="text-xs text-muted w-full">Zapped elements — Restore brings one back</div>
                   {selected.zaps.map((zap, index) => (
                     <div key={`${zap.selector}-${index}`} class="flex flex-row items-center gap-2 rounded-lg border border-border bg-background px-2.5 py-1.5">
                       <div class="text-xs truncate flex-1">{zap.label}</div>
@@ -750,10 +753,10 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
 
             <Divider />
 
-            <div class="flex flex-col gap-2">
+            <div class="flex flex-col gap-2 w-full">
               <SubHeader title="CSS rules" hint="picked elements, styled" />
               {selected.rules.length === 0 ? (
-                <div class="text-xs text-muted">No rules yet. Use Style element to pick one, then add declarations.</div>
+                <div class="text-xs text-muted w-full">No rules yet. Use Style element to pick one, then add declarations.</div>
               ) : null}
               {selected.rules.map((entry, index) => (
                 <div
@@ -765,7 +768,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                 >
                   <div class="text-xs font-medium truncate flex-1">{entry.label}</div>
                   <Badge label={`${entry.declarations.length} decl`} />
-                  <div class="text-xs text-muted">{index === selectedRule ? "▾" : "›"}</div>
+                  <div class="text-xs text-muted w-full">{index === selectedRule ? "▾" : "›"}</div>
                 </div>
               ))}
               {rule ? (
@@ -773,7 +776,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                   <div class="text-xs text-muted font-mono truncate">{rule.selector}</div>
                   {rule.candidates.length > 1 ? (
                     <div class="flex flex-col gap-1">
-                      <div class="text-xs text-muted">Selector candidates</div>
+                      <div class="text-xs text-muted w-full">Selector candidates</div>
                       <div class="flex flex-row flex-wrap gap-1.5">
                         {rule.candidates.map((candidate) => (
                           <Btn
@@ -802,7 +805,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                     </div>
                   ))}
                   <div class="flex flex-col gap-1">
-                    <div class="text-xs text-muted">Quick add</div>
+                    <div class="text-xs text-muted w-full">Quick add</div>
                     <div class="flex flex-row flex-wrap gap-1.5">
                       <Btn label="Hide" onClick={() => addDeclaration("display: none !important;")} />
                       <Btn label="Bold" onClick={() => addDeclaration("font-weight: 700 !important;")} />
@@ -856,9 +859,9 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
 
             <Divider />
 
-            <div class="flex flex-col gap-2">
+            <div class="flex flex-col gap-2 w-full">
               <SubHeader title="Custom CSS" hint="styles.css · applies live" />
-              <div class="text-xs text-muted">
+              <div class="text-xs text-muted w-full">
                 {selected.css.length} chars · edit in your editor, or paste here · var(--boost-tint) and --arc-palette-* are available
               </div>
               <div class="flex flex-row flex-wrap gap-1.5">
@@ -886,7 +889,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                 />
               </div>
               <div class="flex flex-col gap-1">
-                <div class="text-xs text-muted">Presets</div>
+                <div class="text-xs text-muted w-full">Presets</div>
                 <div class="flex flex-row flex-wrap gap-1.5">
                   {CSS_PRESETS.map((preset) => (
                     <Btn
@@ -907,9 +910,9 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
 
             <Divider />
 
-            <div class="flex flex-col gap-2">
+            <div class="flex flex-col gap-2 w-full">
               <SubHeader title="Custom JavaScript" hint="script.js · runs after reload" />
-              <div class="text-xs text-muted">{selected.js.length} chars · boost.send/on bridge in ISOLATED world</div>
+              <div class="text-xs text-muted w-full">{selected.js.length} chars · boost.send/on bridge in ISOLATED world</div>
               <div class="flex flex-row flex-wrap gap-1.5">
                 <Btn
                   label="Edit file"
@@ -940,7 +943,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                 />
               </div>
               <div class="flex flex-col gap-1">
-                <div class="text-xs text-muted">Run at</div>
+                <div class="text-xs text-muted w-full">Run at</div>
                 <Segmented
                   value={selected.runAt}
                   options={[
@@ -952,7 +955,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                 />
               </div>
               <div class="flex flex-col gap-1">
-                <div class="text-xs text-muted">World</div>
+                <div class="text-xs text-muted w-full">World</div>
                 <Segmented
                   value={selected.world}
                   options={[
@@ -967,11 +970,59 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
         </div>
       ) : null}
 
-      <div class="flex flex-col gap-2">
+      <div class="flex flex-col gap-2 w-full">
+        <div class="flex flex-row items-center gap-2 px-0.5 w-full">
+          <div class="text-xs font-semibold text-muted uppercase whitespace-nowrap">All boosts</div>
+          <div class="text-xs text-muted truncate flex-1">plain files — see Folder below</div>
+          <Btn
+            label={listOpen || search.trim() ? "Hide" : `Show (${boosts.length})`}
+            quiet
+            onClick={() => setListOpen(!(listOpen || search.trim() !== ""))}
+          />
+        </div>
+        {listOpen || search.trim() ? (
+          <div class="flex flex-col gap-1">
+            {filtered.length === 0 ? (
+              <Card>
+                <div class="text-xs text-muted w-full">
+                  {search.trim() ? "No boosts match that search." : "No boosts yet. Boost this site above, or import your Arc Boosts below."}
+                </div>
+              </Card>
+            ) : null}
+            {filtered.map((boost) => {
+              const host = patternHost(boost.matches[0] ?? "").replace(/^\*\./, "");
+              const badges = boostBadges(boost);
+              const isSelected = boost.id === selectedId;
+              return (
+                <div
+                  key={boost.id}
+                  class={`flex flex-row items-center gap-2 rounded-lg border px-2.5 py-1.5 cursor-pointer ${
+                    isSelected ? "bg-surface-hover border-accent" : "bg-surface border-border hover:bg-surface-hover"
+                  }`}
+                  onClick={() => {
+                    selectBoost(boost);
+                    setListOpen(false);
+                  }}
+                >
+                  <Favicon url={`https://${host}`} size={14} />
+                  <div class="text-xs font-medium truncate flex-1 min-w-0">{boost.name}</div>
+                  <div class="text-xs text-muted truncate max-w-[180px]">
+                    {host}
+                    {badges.length > 0 ? ` · ${badges.join(" · ")}` : ""}
+                  </div>
+                  <Switch on={boost.enabled} onClick={() => void commit({ ...boost, enabled: !boost.enabled })} />
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
+      </div>
+
+      <div class="flex flex-col gap-2 w-full">
         <SectionTitle title="Folder & import" hint="plain files, git-friendly" />
         <Card>
           <div class="text-xs font-mono text-muted truncate">{engine.dir()}</div>
-          <div class="text-xs text-muted">
+          <div class="text-xs text-muted w-full">
             Each boost is a folder: boost.json + styles.css + script.js. Edit files directly or keep the folder in git — changes apply live.
           </div>
           <div class="flex flex-row flex-wrap gap-1.5">
@@ -1029,7 +1080,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                 .catch((error) => say(errorText(error), "error"));
             }}
           />
-          <div class="text-xs text-muted">
+          <div class="text-xs text-muted w-full">
             Arc import reads code Boosts from ~/Library/Application Support/Arc/boosts. Zap/font/color-only Arc Boosts live in Arc's sync database and cannot be imported from files. Arc stops working Dec 22, 2026.
           </div>
           {engine.problems().map((problem) => (
@@ -1039,8 +1090,8 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
             </div>
           ))}
           <Divider />
-          <div class="text-xs text-muted">
-            Shortcuts: ⇧⌘B panel · ⌘⌥B toggle this site. Commands: “Boosts: Zap Element”, “Boosts: Style Element”, “Boosts: New Boost”. Plugin Inspector: ⌥⇧⌘P.
+          <div class="text-xs text-muted w-full">
+            Close hides the panel (boosts keep applying); ⇧⌘B reopens. Shortcuts: ⌘⌥B toggle this site. Commands: “Boosts: Zap Element”, “Boosts: Style Element”, “Boosts: New Boost”. Plugin Inspector: ⌥⇧⌘P.
           </div>
         </Card>
       </div>
@@ -1074,11 +1125,21 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
 
   if (popped) {
     return (
-      <div class="absolute top-3 right-3 w-96 max-h-full flex flex-col">
-        <div class="relative flex flex-col rounded-2xl border border-border bg-surface shadow-lg overflow-hidden">
+      <div
+        class={`absolute flex flex-col left-[${geom.x}px] top-[${geom.y}px] w-[${geom.w}px] h-[${geom.h}px]`}
+        onMouseMove={dragMove}
+        onMouseUp={dragEnd}
+      >
+        <div class="relative flex flex-col h-full rounded-2xl border border-border bg-surface shadow-lg overflow-hidden">
           {header}
           {body}
           {modal}
+          <div
+            class="absolute bottom-0 right-0 size-5 cursor-nwse-resize flex flex-row items-end justify-end"
+            onMouseDown={dragStart("resize")}
+          >
+            <div class="text-xs text-muted px-1">◢</div>
+          </div>
         </div>
       </div>
     );

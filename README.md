@@ -6,7 +6,9 @@ with its own README, tests, and install steps.
 
 | Plugin | What it does |
 | --- | --- |
-| [Boosts](plugins/boosts/) | Arc-style per-site customization: CSS overrides, zaps, rules, tints, fonts — stored as plain files you can keep in git. Panel docks or pops out as a floating card. |
+| [Boosts](plugins/boosts/) | Arc-style per-site customization: CSS overrides, zaps, rules, tints, fonts — stored as plain files you can keep in git. Panel docks or pops out as a floating, draggable card. |
+| [Clipper](plugins/clipper/) | Save pages and selections as markdown files with frontmatter — research that lands in your folder, not a sync database. |
+| [GitHub Companion](plugins/github-companion/) | Dock with your open PRs, review requests, and check-rollup status across watched repos. |
 
 ## Install
 

@@ -84,6 +84,7 @@ export interface Host {
 export interface Settings {
   dir?: string;
   allOff?: boolean;
+  popGeom?: { x: number; y: number; w: number; h: number };
 }
 
 export interface ImportResult {
@@ -515,6 +516,11 @@ export function createEngine(host: Host) {
     applyAll();
   }
 
+  async function setPopGeom(popGeom: { x: number; y: number; w: number; h: number }): Promise<void> {
+    settings = { ...settings, popGeom };
+    await host.storageSet(SETTINGS_KEY, settings);
+  }
+
   async function setDir(nextDir: string): Promise<void> {
     const clean = nextDir.trim().replace(/\/$/, "");
     if (!clean) throw new Error("Folder path is empty.");
@@ -711,6 +717,7 @@ export function createEngine(host: Host) {
     newBoostForUrl,
     toggleForUrl,
     setAllOff,
+    setPopGeom,
     setDir,
     resetDir,
     addZap,

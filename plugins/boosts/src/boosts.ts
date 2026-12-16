@@ -160,13 +160,8 @@ export function validatePattern(pattern: string): PatternCheck {
 
 export function matchPattern(pattern: string, url: string): boolean {
   if (!validatePattern(pattern).ok) return false;
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return false;
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  const parsed = parseWebUrl(url);
+  if (!parsed) return false;
   const match = /^(\*|https?):\/\/([^/]+)(\/.*)$/.exec(pattern.trim());
   if (!match) return false;
   const scheme = match[1];
@@ -196,16 +191,32 @@ export function matchPattern(pattern: string, url: string): boolean {
   return pathRegex.test(parsed.pathname + parsed.search);
 }
 
-export function hostOf(url: string): string {
+// Ardia tab URLs are not guaranteed to carry a scheme, so URL parsing
+// normalizes scheme-less host/path strings before giving up.
+export function parseWebUrl(url: string): URL | null {
+  const trimmed = url.trim();
+  if (!trimmed) return null;
   try {
-    return new URL(url).hostname.toLowerCase();
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed : null;
   } catch {
-    return "";
+    if (/^[a-z0-9.-]+\.[a-z]{2,}([/?#:]|$)/i.test(trimmed)) {
+      try {
+        return new URL(`https://${trimmed}`);
+      } catch {
+        return null;
+      }
+    }
+    return null;
   }
 }
 
+export function hostOf(url: string): string {
+  return parseWebUrl(url)?.hostname.toLowerCase() ?? "";
+}
+
 export function isWebUrl(url: string): boolean {
-  return /^https?:\/\//i.test(url);
+  return parseWebUrl(url) !== null;
 }
 
 export function patternForHost(host: string, subdomains = true): string {

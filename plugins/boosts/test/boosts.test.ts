@@ -10,6 +10,8 @@ import {
   generateCss,
   generateJs,
   hasPreset,
+  hostOf,
+  isWebUrl,
   luminance,
   makeBoostId,
   matchPattern,
@@ -178,6 +180,17 @@ test("boostsForUrl prefers enabled boosts", () => {
   const on = defaultBoost({ id: "on", name: "On", matches: ["*://*.example.com/*"], enabled: true });
   const result = boostsForUrl([off, on], "https://www.example.com/page");
   assert.equal(result[0].id, "on");
+});
+
+test("scheme-less tab URLs still match and resolve hosts", () => {
+  assert.equal(hostOf("app.monarch.com/accounts"), "app.monarch.com");
+  assert.equal(hostOf("https://app.monarch.com/accounts"), "app.monarch.com");
+  assert.equal(hostOf("about:blank"), "");
+  assert.equal(isWebUrl("app.monarch.com/accounts"), true);
+  assert.equal(isWebUrl("ardia://settings"), false);
+  assert.equal(matchPattern("*://*.monarch.com/*", "app.monarch.com/accounts"), true);
+  assert.equal(matchPattern("*://*.monarch.com/*", "https://app.monarch.com/accounts"), true);
+  assert.equal(matchPattern("*://*.monarch.com/*", "youtube.com/watch"), false);
 });
 
 test("sanitizeBoost clamps values and drops invalid entries", () => {
