@@ -6,7 +6,7 @@
 
 import type { ViewContext } from "ardia/ui";
 import { Favicon, LiquidGlass, Modal, TextInput } from "ardia/widgets";
-import { active, activeChanged, updated } from "ardia/tabs";
+import { active, activeChanged, list, updated } from "ardia/tabs";
 import { message } from "ardia/extensions";
 import { readText, writeText } from "ardia/clipboard";
 import {
@@ -167,12 +167,24 @@ function Card(props: { children?: unknown }) {
 export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext<{ popped?: boolean }>) {
   const popped = props.popped === true;
   const [boosts, setBoosts] = cx.useState<Boost[]>([]);
-  const [tab, setTab] = cx.useState<TabLike | null>(() => active());
+  // The open page: Ardia's active-tab call first; if it comes back empty
+  // (mid-navigation, focus quirks), fall back to the tab list, preferring
+  // tabs flagged active and then the most recently used one.
+  const detectTab = (): TabLike | null => {
+    const direct = active() as TabLike | null;
+    if (direct && direct.url) return direct;
+    const all = ((list() as (TabLike & { active?: boolean; lastActiveAt?: number })[]) ?? []).filter((entry) => entry && entry.url);
+    const actives = all.filter((entry) => entry.active);
+    const pool = actives.length > 0 ? actives : all;
+    pool.sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0));
+    return pool[0] ?? direct;
+  };
+  const [tab, setTab] = cx.useState<TabLike | null>(() => detectTab());
   const [selectedId, setSelectedId] = cx.useState<string>("");
   const [selectedRule, setSelectedRule] = cx.useState<number>(-1);
   const [search, setSearch] = cx.useState<string>("");
   const [status, setStatus] = cx.useState<Status>({ text: "", kind: "info" });
-  const [picking, setPicking] = cx.useState<"zap" | "style" | null>(null);
+  const [picking, setPicking] = cx.useState<"zap" | "style" | "copy" | null>(null);
   const [confirmDelete, setConfirmDelete] = cx.useState<boolean>(false);
   const [nameDraft, setNameDraft] = cx.useState<string>("");
   const [patternDraft, setPatternDraft] = cx.useState<string>("");
@@ -191,8 +203,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
   const statusTimer = cx.useRef<ReturnType<typeof setTimeout> | null>(null);
   const boostsJson = cx.useRef<string>("");
   const selectedRef = cx.useRef<string>("");
-  const openCountRef = cx.useRef<number>(-1);
-  const lastHostRef = cx.useRef<string>("");
+  const autoKeyRef = cx.useRef<string>("");
 
   const selected = boosts.find((boost) => boost.id === selectedId) ?? null;
   const tabHost = tab && isWebUrl(tab.url) ? hostOf(tab.url) : "";
@@ -223,7 +234,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
   const refreshList = (list: Boost[], keepSelection = true) => {
     boostsJson.current = JSON.stringify(list);
     setBoosts(list);
-    const currentTab = active();
+    const currentTab = detectTab();
     setTab(currentTab);
     if (!keepSelection || !list.some((boost) => boost.id === selectedRef.current)) {
       const primary = currentTab && isWebUrl(currentTab.url) ? primaryBoostForUrl(list, currentTab.url) : null;
@@ -281,7 +292,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
     });
     updated.on(() => {
       if (gen !== wiringGen.current) return;
-      setTab(active());
+      setTab(detectTab());
     });
     message.on((event: { topic: string; payload: unknown }) => {
       if (gen !== wiringGen.current) return;
@@ -289,11 +300,11 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
         const payload = (event.payload ?? {}) as { mode?: string; candidates?: { selector: string }[] };
         void engine.refresh().then((list) => {
           refreshList(list);
-          if (payload.mode === "style") {
+          if (payload.mode === "style" || payload.mode === "copy") {
             setPicking(null);
             const boost = engine.get(selectedRef.current);
             if (boost && boost.rules.length > 0) setSelectedRule(boost.rules.length - 1);
-            say("Rule added — add declarations below to style it.");
+            say(payload.mode === "copy" ? "Styles copied into a new rule — tweak the declarations to override." : "Rule added — add declarations below to style it.");
           } else {
             say("Element hidden. Click more, or Done in the page bar.");
           }
@@ -309,41 +320,41 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
       lastTick.current = Date.now();
       void engine.refresh().then((list) => {
         if (JSON.stringify(list) !== boostsJson.current) refreshList(list);
-        const currentTab = active();
+        const currentTab = detectTab();
         setTab((previous) => (previous?.url === currentTab?.url && previous?.id === currentTab?.id ? previous : currentTab));
       });
     }, 2000);
   };
   ensureWired();
 
-  // Auto-select: follow the open website. Driven from render so it works
-  // on (re)mount and after close/reopen cycles, not only while the poll
-  // happens to be alive. Manual selection on the same site is kept until
-  // the panel reopens or the site changes.
+  // Auto-select: follow the open website. Re-evaluated whenever an input
+  // changes — panel (re)open, tab/site change, boosts finishing their
+  // async load, or the site's primary boost changing — so a late load
+  // can never leave the editor pointing at the wrong boost. A manual
+  // selection survives until one of those inputs changes.
   {
     const opens = engine.panelOpens();
-    const hostChanged = tabHost !== lastHostRef.current;
-    const reopened = opens !== openCountRef.current;
-    if ((reopened || hostChanged) && boosts.length > 0) {
-      openCountRef.current = opens;
-      lastHostRef.current = tabHost;
-      if (tabHost && tab) {
-        const primary = primaryBoostForUrl(boosts, tab.url);
-        // Working on a site: keep its editor front and center, list tucked away.
-        setTimeout(() => setListOpen(!primary), 0);
-        if (primary && primary.id !== selectedRef.current) {
-          setTimeout(() => selectBoost(primary), 0);
-        }
+    const primary = tab && isWebUrl(tab.url) ? primaryBoostForUrl(boosts, tab.url) : null;
+    const autoKey = `${opens}|${tab?.id ?? ""}|${tabHost}|${primary ? primary.id : ""}|${boosts.length > 0}`;
+    if (autoKey !== autoKeyRef.current) {
+      autoKeyRef.current = autoKey;
+      if (primary) {
+        setTimeout(() => {
+          setListOpen(false);
+          if (primary.id !== selectedRef.current) selectBoost(primary);
+        }, 0);
+      } else if (tabHost) {
+        setTimeout(() => setListOpen(true), 0);
       }
     }
   }
 
-  const beginPick = async (mode: "zap" | "style") => {
+  const beginPick = async (mode: "zap" | "style" | "copy") => {
     if (!selected) return;
     try {
       setPicking(mode);
       await engine.startPick(selected.id, mode);
-      say(mode === "zap" ? "Reloading the tab — click elements to hide them." : "Reloading the tab — click an element to style it.", "info");
+      say(mode === "zap" ? "Reloading the tab — click elements to hide them." : mode === "copy" ? "Reloading the tab — click an element to copy its styles." : "Reloading the tab — click an element to style it.", "info");
     } catch (error) {
       setPicking(null);
       say(errorText(error), "error");
@@ -403,16 +414,13 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
   const header = (
     <div class="relative shrink-0">
       <LiquidGlass radius={0} />
-      <div class="relative flex flex-col gap-2 px-3 py-2 border-b border-border">
+      <div class="relative flex flex-col gap-1.5 px-3 py-1.5 border-b border-border">
         <div class="flex flex-row items-center gap-2">
           <div
-            class={`flex flex-row items-baseline gap-2 flex-1 min-w-0 ${popped ? "cursor-move" : ""}`}
+            class={`flex-1 min-w-0 truncate text-sm font-semibold ${popped ? "cursor-move" : ""}`}
             onMouseDown={dragStart("move")}
           >
-            <div class="text-base font-semibold whitespace-nowrap">Boosts</div>
-            <div class="text-xs text-muted whitespace-nowrap truncate">
-              {onCount} on · {boosts.length} of {LIMITS.MAX_BOOSTS}
-            </div>
+            Boosts · {onCount} on · {boosts.length} boosts
           </div>
           {popped ? (
             <Btn
@@ -438,7 +446,10 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
           )}
         </div>
         <div class="flex flex-row items-center gap-2">
-          <div class="text-xs flex-1">All boosts off</div>
+          <div class="flex-1 min-w-0">
+            <TextInput value={search} placeholder="Search boosts…" onChange={(value: string) => setSearch(value)} />
+          </div>
+          <div class="text-xs text-muted whitespace-nowrap">All off</div>
           <Switch
             on={allOff}
             onClick={() => {
@@ -449,11 +460,10 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
             }}
           />
         </div>
-        <TextInput value={search} placeholder="Search boosts by name or site…" onChange={(value: string) => setSearch(value)} />
         {status.text ? (
           <div class="flex flex-row items-center gap-2">
             <div class={`size-2 rounded-full shrink-0 ${status.kind === "error" ? "bg-danger" : status.kind === "info" ? "bg-accent" : "bg-success"}`} />
-            <div class={`text-xs ${status.kind === "error" ? "text-danger" : "text-muted"}`}>{status.text}</div>
+            <div class={`text-xs truncate ${status.kind === "error" ? "text-danger" : "text-muted"}`}>{status.text}</div>
           </div>
         ) : null}
       </div>
@@ -477,7 +487,9 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
             <div class="text-xs text-muted w-full">No web page in the active tab. Open a site, then boost it from here.</div>
           )}
           {siteBoosts.length === 0 && tab && isWebUrl(tab.url) ? (
-            <Btn
+            <div class="flex flex-col gap-2 w-full">
+              <div class="text-xs text-muted truncate">No boost matches this page yet · {tab.url}</div>
+              <Btn
               label="Boost this site"
               primary
               onClick={() => {
@@ -490,7 +502,8 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                   })
                   .catch((error) => say(errorText(error), "error"));
               }}
-            />
+              />
+            </div>
           ) : null}
           {siteBoosts.map((boost) => (
             <div key={boost.id} class="flex flex-row items-center gap-2">
@@ -719,10 +732,11 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
             <Divider />
 
             <div class="flex flex-col gap-2 w-full">
-              <SubHeader title="Zap & style" hint="click elements in the page" />
+              <SubHeader title="Zap & style" hint="hide, style, or copy an element's styles" />
               <div class="flex flex-row gap-1.5">
                 <Btn label={picking === "zap" ? "Zapping…" : "Zap element"} primary={picking === "zap"} onClick={() => void beginPick("zap")} />
                 <Btn label={picking === "style" ? "Picking…" : "Style element"} primary={picking === "style"} onClick={() => void beginPick("style")} />
+                <Btn label={picking === "copy" ? "Copying…" : "Copy styles"} primary={picking === "copy"} onClick={() => void beginPick("copy")} />
               </div>
               {selected.zaps.length > 0 ? (
                 <div class="flex flex-col gap-1.5">
@@ -843,7 +857,16 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                     onChange={(value: string) => setDeclDraft(value)}
                     onSubmit={(value: string) => addDeclaration(value)}
                   />
-                  <div class="flex flex-row">
+                  <div class="flex flex-row gap-1.5">
+                    <Btn
+                      label="Copy CSS"
+                      onClick={() => {
+                        const text = `${rule.selector} {\n${rule.declarations.map((declaration) => `  ${declaration}`).join("\n")}\n}`;
+                        void writeText(text)
+                          .then(() => say("Rule CSS copied — paste it anywhere."))
+                          .catch((error) => say(errorText(error), "error"));
+                      }}
+                    />
                     <Btn
                       label="Delete rule"
                       danger

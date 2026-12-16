@@ -283,6 +283,22 @@ export function validDeclaration(declaration: string): boolean {
   return /^[a-z-]+\s*:/i.test(value) || /^--[a-z0-9-]+\s*:/i.test(value);
 }
 
+// Parse a block of CSS declaration lines (e.g. computed styles captured
+// by the picker's copy mode) into rule declarations. Anything that is
+// not a plain `prop: value` line is dropped.
+export function parseDeclarationLines(css: string): string[] {
+  const lines: string[] = [];
+  for (const raw of css.split("\n")) {
+    const line = raw.trim().replace(/;$/, "").trim();
+    if (!line || /[<>]/.test(line) || /javascript:|expression\(/i.test(line)) continue;
+    const declaration = `${line};`;
+    if (!validDeclaration(declaration)) continue;
+    lines.push(declaration);
+    if (lines.length >= 60) break;
+  }
+  return lines;
+}
+
 export function normalizeDeclaration(declaration: string): string {
   const value = declaration.trim().replace(/;+$/, "");
   return `${value};`;

@@ -134,6 +134,9 @@ export const PICKER_CODE = `(() => {
     if (mode === "style") {
       setBarText("Style: click an element to create a CSS rule \\u00b7 Esc cancels");
     }
+    if (mode === "copy") {
+      setBarText("Copy styles: click an element to copy its styles into a rule \\u00b7 Esc cancels");
+    }
   }
 
   function block(e) {
@@ -152,6 +155,13 @@ export const PICKER_CODE = `(() => {
     var el = current || e.target;
     if (!el || el === box || el === document.body || el === document.documentElement) return;
     var label = labelFor(el);
+    if (mode === "copy") {
+      var copyCandidates = candidatesFor(el);
+      var css = computedCss(el);
+      stop();
+      try { bridge && bridge.send("boosts:picked", { mode: "copy", candidates: copyCandidates, css: css, label: label, host: location.host }); } catch (err) {}
+      return;
+    }
     if (mode === "style") {
       var candidates = candidatesFor(el);
       stop();
@@ -180,12 +190,40 @@ export const PICKER_CODE = `(() => {
     if (e.key === "Escape") { e.preventDefault(); finish(); }
   }
 
+  function computedCss(el) {
+    var props = [
+      "display", "position", "color", "background-color", "background-image",
+      "font-family", "font-size", "font-weight", "font-style", "line-height",
+      "letter-spacing", "text-align", "text-transform", "text-decoration-line",
+      "margin-top", "margin-right", "margin-bottom", "margin-left",
+      "padding-top", "padding-right", "padding-bottom", "padding-left",
+      "border-top-width", "border-top-style", "border-top-color",
+      "border-right-width", "border-right-style", "border-right-color",
+      "border-bottom-width", "border-bottom-style", "border-bottom-color",
+      "border-left-width", "border-left-style", "border-left-color",
+      "border-radius", "box-shadow", "opacity", "visibility", "cursor",
+      "overflow", "vertical-align", "white-space"
+    ];
+    var style = window.getComputedStyle(el);
+    var lines = [];
+    for (var i = 0; i < props.length; i++) {
+      var value = style.getPropertyValue(props[i]);
+      if (!value) continue;
+      if (props[i] === "background-image" && value === "none") continue;
+      if (props[i] === "box-shadow" && value === "none") continue;
+      lines.push(props[i] + ": " + value + ";");
+    }
+    return lines.join("\\n").slice(0, 4000);
+  }
+
   function start(nextMode) {
-    if (nextMode === "style" || nextMode === "zap") mode = nextMode;
+    if (nextMode === "style" || nextMode === "zap" || nextMode === "copy") mode = nextMode;
     ensureUi();
     setBarText(mode === "style"
       ? "Style: click an element to create a CSS rule \\u00b7 Esc cancels"
-      : "Zap: click elements to hide them \\u00b7 Esc finishes");
+      : mode === "copy"
+        ? "Copy styles: click an element to copy its styles into a rule \\u00b7 Esc cancels"
+        : "Zap: click elements to hide them \\u00b7 Esc finishes");
     if (active) return;
     active = true;
     document.addEventListener("mousemove", onMove, true);

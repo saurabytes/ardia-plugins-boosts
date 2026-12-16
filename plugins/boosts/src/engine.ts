@@ -571,9 +571,9 @@ export function createEngine(host: Host) {
   // The pending pick lives in the engine so picks started from the panel
   // and picks started from commands take the same path. (Previously only
   // the command path armed the handler, so panel picks were dropped.)
-  let pick: { boostId: string; mode: "zap" | "style"; at: number } | null = null;
+  let pick: { boostId: string; mode: "zap" | "style" | "copy"; at: number } | null = null;
 
-  function pendingPick(): { boostId: string; mode: "zap" | "style"; at: number } | null {
+  function pendingPick(): { boostId: string; mode: "zap" | "style" | "copy"; at: number } | null {
     if (pick && Date.now() - pick.at > 180000) pick = null;
     return pick;
   }
@@ -582,7 +582,7 @@ export function createEngine(host: Host) {
     pick = null;
   }
 
-  async function startPick(boostId: string, mode: "zap" | "style"): Promise<{ tabId: string; host: string }> {
+  async function startPick(boostId: string, mode: "zap" | "style" | "copy"): Promise<{ tabId: string; host: string }> {
     const boost = get(boostId);
     if (!boost) throw new Error("Boost not found.");
     pick = { boostId, mode, at: Date.now() };

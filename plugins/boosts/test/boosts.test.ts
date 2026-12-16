@@ -15,6 +15,7 @@ import {
   luminance,
   makeBoostId,
   matchPattern,
+  parseDeclarationLines,
   patternForHost,
   readableTextOn,
   removePreset,
@@ -264,4 +265,17 @@ test("Arc import converts manifests and patterns", () => {
   assert.match(boost.css, /background: #fff/);
   assert.match(boost.js, /console\.log/);
   assert.equal(arcImportBoost({ content_scripts: [] }, {}, new Set(), "x", 0), null);
+});
+
+test("parseDeclarationLines keeps plain declarations, drops junk", () => {
+  const css = [
+    "color: rgb(20, 24, 29);",
+    "font-size: 14px",
+    "not a declaration",
+    "</style><script>alert(1)</script>",
+    "background: url(javascript:alert(1));",
+    "  margin-top: 8px;  ",
+    "",
+  ].join("\n");
+  assert.deepEqual(parseDeclarationLines(css), ["color: rgb(20, 24, 29);", "font-size: 14px;", "margin-top: 8px;"]);
 });

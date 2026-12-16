@@ -4,7 +4,7 @@
 import { command } from "ardia/chrome";
 import { broadcast, message } from "ardia/extensions";
 import { active } from "ardia/tabs";
-import { hostOf, isWebUrl, primaryBoostForUrl, type Rule, type Zap } from "./boosts.ts";
+import { hostOf, isWebUrl, parseDeclarationLines, primaryBoostForUrl, type Rule, type Zap } from "./boosts.ts";
 import { engine, realHost } from "./instance.ts";
 import { TOPIC_PICK_DONE, TOPIC_PICK_READY, TOPIC_PICK_START, TOPIC_PICKED } from "./picker.ts";
 
@@ -89,6 +89,7 @@ interface PickedPayload {
   relatedSelector?: string | null;
   relatedCount?: number;
   candidates?: { selector: string; kind: string; count: number }[];
+  css?: string;
   label?: string;
 }
 
@@ -105,6 +106,29 @@ async function handlePicked(payload: PickedPayload): Promise<void> {
         label: typeof payload.label === "string" ? payload.label : payload.selector,
       };
       await engine.addZap(boostId, zap);
+      return;
+    }
+    if (payload.mode === "copy" && Array.isArray(payload.candidates) && payload.candidates.length > 0) {
+      const candidates = payload.candidates
+        .filter((candidate) => candidate && typeof candidate.selector === "string")
+        .map((candidate) => candidate.selector);
+      if (candidates.length === 0) return;
+      const declarations = parseDeclarationLines(typeof payload.css === "string" ? payload.css : "");
+      if (declarations.length === 0) {
+        await notify("Boosts", "No styles could be captured from that element.");
+        return;
+      }
+      const unique = payload.candidates.find((candidate) => candidate.count === 1);
+      const rule: Rule = {
+        selector: unique?.selector ?? candidates[0],
+        candidates,
+        declarations,
+        label: typeof payload.label === "string" ? payload.label : candidates[0],
+      };
+      await engine.addRule(boostId, rule);
+      engine.stopPick();
+      await engine.openPanel();
+      await notify("Styles copied", "The element's styles are in a new rule — edit the declarations to override them.");
       return;
     }
     if (payload.mode === "style" && Array.isArray(payload.candidates) && payload.candidates.length > 0) {
