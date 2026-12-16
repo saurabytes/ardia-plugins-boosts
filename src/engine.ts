@@ -1,0 +1,665 @@
+// Boosts engine: file-backed boost storage, registration with Ardia's page
+// script/style host, picker orchestration, and Arc import. All host access
+// goes through the Host interface so the engine is testable with a fake host.
+
+import {
+  LIMITS,
+  arcImportBoost,
+  boostHosts,
+  boostsForUrl,
+  defaultBoost,
+  exampleBoosts,
+  generateCss,
+  generateJs,
+  hostOf,
+  isWebUrl,
+  makeBoostId,
+  patternForHost,
+  primaryBoostForUrl,
+  resetBoostEdits,
+  sanitizeBoost,
+  serializeBoostJson,
+  themeSpecFor,
+  validSelector,
+  type Boost,
+  type Rule,
+  type Zap,
+} from "./boosts.ts";
+import { PICKER_CODE, PICKER_ID, TOPIC_PICK_START } from "./picker.ts";
+
+export interface TabLike {
+  id: string;
+  url: string;
+  title: string;
+  favicon?: string | null;
+}
+
+export interface StyleRegistration {
+  id: string;
+  matches: string[];
+  excludeMatches: string[];
+  css: string;
+  allFrames: boolean;
+}
+
+export interface ScriptRegistration {
+  id: string;
+  matches: string[];
+  excludeMatches: string[];
+  code: string;
+  runAt: string;
+  world: string;
+  allFrames: boolean;
+}
+
+export interface Host {
+  storageGet(key: string): Promise<unknown>;
+  storageSet(key: string, value: unknown): Promise<void>;
+  paths(): { storageDir: string; pluginDir: string; homeDir: string | null; configDir: string | null };
+  readDir(path: string): Promise<{ name: string; kind: string }[]>;
+  readText(path: string): Promise<string>;
+  writeText(path: string, text: string): Promise<void>;
+  mkdir(path: string): Promise<void>;
+  remove(path: string): Promise<void>;
+  exists(path: string): Promise<boolean>;
+  watch(path: string, onChange: (path: string) => void): Promise<number>;
+  unwatch(id: number): void;
+  openPath(path: string): Promise<void>;
+  registerStyle(style: StyleRegistration): string;
+  unregisterStyle(id: string): boolean;
+  registerScript(script: ScriptRegistration): string;
+  unregisterScript(id: string): boolean;
+  listRegistrations(): { scripts: { id: string }[]; styles: { id: string }[] };
+  applyForSite(site: string, spec: Record<string, unknown> | null): boolean;
+  activeTab(): TabLike | null;
+  listTabs(): TabLike[];
+  reloadTab(tabId: string): Promise<void>;
+  broadcast(topic: string, payload: unknown): number;
+  notify(title: string, body: string): Promise<void>;
+  registerDock(options: { id: string; title: string; edge: string; view: string }): Promise<number>;
+  unregisterMount(handle: number): Promise<boolean>;
+}
+
+export interface Settings {
+  dir?: string;
+  allOff?: boolean;
+}
+
+export interface ImportResult {
+  imported: string[];
+  skipped: string[];
+  error?: string;
+}
+
+const SETTINGS_KEY = "boosts.settings.v1";
+
+function styleId(boostId: string): string {
+  return `boost-${boostId}-style`;
+}
+
+function scriptId(boostId: string): string {
+  return `boost-${boostId}-script`;
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function createEngine(host: Host) {
+  let boosts: Boost[] = [];
+  let settings: Settings = {};
+  let dir = "";
+  let problems: string[] = [];
+  let watchId: number | null = null;
+  let panelHandle: number | null = null;
+  let panelOpens = 0;
+
+  // The dock is registered at runtime (not in the manifest) so the plugin
+  // can close and reopen it: Ardia's dock rails have a collapsed state,
+  // but no built-in gesture, menu item, or shortcut toggles it.
+  async function openPanel(): Promise<boolean> {
+    if (panelHandle !== null) return true;
+    try {
+      panelHandle = await host.registerDock({ id: "boosts.dock", title: "Boosts", edge: "right", view: "src/panel.tsx" });
+      panelOpens += 1;
+      return true;
+    } catch {
+      panelHandle = null;
+      return false;
+    }
+  }
+
+  async function closePanel(): Promise<boolean> {
+    if (panelHandle === null) return true;
+    const handle = panelHandle;
+    panelHandle = null;
+    try {
+      return await host.unregisterMount(handle);
+    } catch {
+      return false;
+    }
+  }
+
+  async function togglePanel(): Promise<boolean> {
+    if (panelHandle !== null) {
+      await closePanel();
+      return false;
+    }
+    return openPanel();
+  }
+  let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+  let writing = false;
+  const diskSnapshot = new Map<string, { json: string; css: string; js: string }>();
+  const appliedSignatures = new Map<string, string>();
+
+  function defaultDir(): string {
+    const paths = host.paths();
+    const base = paths.configDir ?? paths.storageDir;
+    return `${base.replace(/\/$/, "")}/boosts`;
+  }
+
+  function boostDir(boostId: string): string {
+    return `${dir}/${boostId}`;
+  }
+
+  async function readOptional(path: string): Promise<string> {
+    try {
+      return await host.readText(path);
+    } catch {
+      return "";
+    }
+  }
+
+  async function loadAll(): Promise<void> {
+    problems = [];
+    const next: Boost[] = [];
+    let entries: { name: string; kind: string }[] = [];
+    try {
+      entries = await host.readDir(dir);
+    } catch (error) {
+      problems.push(`Could not read boosts folder: ${errorText(error)}`);
+    }
+    const folders = entries
+      .filter((entry) => !entry.name.startsWith("."))
+      .map((entry) => entry.name)
+      .sort();
+    for (const folder of folders) {
+      const jsonText = await readOptional(`${dir}/${folder}/boost.json`);
+      if (!jsonText) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(jsonText);
+      } catch {
+        problems.push(`${folder}: boost.json is not valid JSON — skipped.`);
+        continue;
+      }
+      const css = await readOptional(`${dir}/${folder}/styles.css`);
+      const js = await readOptional(`${dir}/${folder}/script.js`);
+      const boost = sanitizeBoost(parsed, css, js, folder);
+      if (!boost) {
+        problems.push(`${folder}: no valid site pattern in boost.json — skipped.`);
+        continue;
+      }
+      diskSnapshot.set(folder, { json: jsonText, css, js });
+      next.push(boost);
+      if (next.length >= LIMITS.MAX_BOOSTS) {
+        problems.push(`Boost limit reached (${LIMITS.MAX_BOOSTS}); extra folders were skipped.`);
+        break;
+      }
+    }
+    next.sort((a, b) => a.name.localeCompare(b.name));
+    boosts = next;
+  }
+
+  function signatureFor(boost: Boost): string {
+    const active = boost.enabled && !settings.allOff;
+    return JSON.stringify({
+      active,
+      matches: boost.matches,
+      css: active ? generateCss(boost) : "",
+      js: active ? generateJs(boost) : "",
+      runAt: boost.runAt,
+      world: boost.world,
+      theme: themeSpecFor(boost),
+    });
+  }
+
+  function applyBoost(boost: Boost): string[] {
+    const errors: string[] = [];
+    const signature = signatureFor(boost);
+    if (appliedSignatures.get(boost.id) === signature) return errors;
+    const active = boost.enabled && !settings.allOff;
+    try {
+      if (active) {
+        const css = generateCss(boost);
+        if (css) {
+          host.registerStyle({
+            id: styleId(boost.id),
+            matches: boost.matches,
+            excludeMatches: [],
+            css,
+            allFrames: false,
+          });
+        } else {
+          host.unregisterStyle(styleId(boost.id));
+        }
+        const code = generateJs(boost);
+        if (code) {
+          host.registerScript({
+            id: scriptId(boost.id),
+            matches: boost.matches,
+            excludeMatches: [],
+            code,
+            runAt: boost.runAt,
+            world: boost.world,
+            allFrames: false,
+          });
+        } else {
+          host.unregisterScript(scriptId(boost.id));
+        }
+      } else {
+        host.unregisterStyle(styleId(boost.id));
+        host.unregisterScript(scriptId(boost.id));
+      }
+    } catch (error) {
+      errors.push(`${boost.name}: ${errorText(error)}`);
+    }
+    const spec = active ? themeSpecFor(boost) : null;
+    for (const site of boostHosts(boost)) {
+      try {
+        host.applyForSite(site, spec);
+      } catch (error) {
+        errors.push(`${boost.name} chrome tint: ${errorText(error)}`);
+        break;
+      }
+    }
+    if (errors.length === 0) appliedSignatures.set(boost.id, signature);
+    return errors;
+  }
+
+  function applyAll(): string[] {
+    const errors: string[] = [];
+    const live = new Set<string>();
+    for (const boost of boosts) {
+      live.add(styleId(boost.id));
+      live.add(scriptId(boost.id));
+      errors.push(...applyBoost(boost));
+    }
+    try {
+      const registrations = host.listRegistrations();
+      for (const style of registrations.styles) {
+        if (style.id.startsWith("boost-") && style.id.endsWith("-style") && !live.has(style.id)) {
+          host.unregisterStyle(style.id);
+        }
+      }
+      for (const script of registrations.scripts) {
+        if (script.id.startsWith("boost-") && script.id.endsWith("-script") && !live.has(script.id)) {
+          host.unregisterScript(script.id);
+        }
+      }
+    } catch {
+      // Cleanup is best-effort; registrations are replaced on the next apply.
+    }
+    return errors;
+  }
+
+  async function saveBoost(boost: Boost): Promise<void> {
+    const folder = boostDir(boost.id);
+    await host.mkdir(folder);
+    const json = serializeBoostJson(boost);
+    const previous = diskSnapshot.get(boost.id);
+    writing = true;
+    try {
+      if (!previous || previous.json !== json) await host.writeText(`${folder}/boost.json`, json);
+      if (!previous || previous.css !== boost.css) await host.writeText(`${folder}/styles.css`, boost.css);
+      if (!previous || previous.js !== boost.js) await host.writeText(`${folder}/script.js`, boost.js);
+    } finally {
+      writing = false;
+    }
+    diskSnapshot.set(boost.id, { json, css: boost.css, js: boost.js });
+  }
+
+  function scheduleReload(): void {
+    if (writing) return;
+    if (reloadTimer) clearTimeout(reloadTimer);
+    reloadTimer = setTimeout(() => {
+      reloadTimer = null;
+      void refresh();
+    }, 300);
+  }
+
+  async function startWatching(): Promise<void> {
+    if (watchId !== null) {
+      host.unwatch(watchId);
+      watchId = null;
+    }
+    try {
+      watchId = await host.watch(dir, () => scheduleReload());
+    } catch {
+      watchId = null;
+    }
+  }
+
+  async function init(): Promise<{ boosts: Boost[]; problems: string[] }> {
+    const stored = await host.storageGet(SETTINGS_KEY);
+    settings = stored && typeof stored === "object" ? (stored as Settings) : {};
+    dir = settings.dir && settings.dir.trim() ? settings.dir.trim().replace(/\/$/, "") : defaultDir();
+    await host.mkdir(dir);
+    await loadAll();
+    if (boosts.length === 0) {
+      for (const example of exampleBoosts(Date.now())) {
+        await saveBoost(example);
+      }
+      await loadAll();
+    }
+    applyAll();
+    await startWatching();
+    if (!(await openPanel())) {
+      problems.push("The Boosts panel could not be opened. Use the Boosts: Toggle Panel command to retry.");
+    }
+    return { boosts: list(), problems: [...problems] };
+  }
+
+  async function refresh(): Promise<Boost[]> {
+    await loadAll();
+    applyAll();
+    return list();
+  }
+
+  function list(): Boost[] {
+    return boosts.map((boost) => ({ ...boost }));
+  }
+
+  function get(boostId: string): Boost | null {
+    return boosts.find((boost) => boost.id === boostId) ?? null;
+  }
+
+  async function upsert(boost: Boost): Promise<{ boost: Boost; errors: string[] }> {
+    const taken = new Set(boosts.map((entry) => entry.id));
+    const clean = sanitizeBoost(boost, boost.css, boost.js, boost.id);
+    if (!clean) throw new Error("Boost has no valid site pattern.");
+    if (taken.has(clean.id) && !boosts.some((entry) => entry.id === clean.id)) {
+      clean.id = makeBoostId(clean.name, taken, Math.random().toString(36).slice(2, 6));
+    }
+    clean.updatedAt = Date.now();
+    await saveBoost(clean);
+    const index = boosts.findIndex((entry) => entry.id === clean.id);
+    if (index >= 0) boosts[index] = clean;
+    else boosts.push(clean);
+    boosts.sort((a, b) => a.name.localeCompare(b.name));
+    const errors = applyBoost(clean);
+    return { boost: clean, errors };
+  }
+
+  async function remove(boostId: string): Promise<void> {
+    const boost = get(boostId);
+    host.unregisterStyle(styleId(boostId));
+    host.unregisterScript(scriptId(boostId));
+    if (boost) {
+      for (const site of boostHosts(boost)) {
+        try {
+          host.applyForSite(site, null);
+        } catch {
+          // Tint cleanup is best-effort.
+        }
+      }
+    }
+    appliedSignatures.delete(boostId);
+    diskSnapshot.delete(boostId);
+    boosts = boosts.filter((entry) => entry.id !== boostId);
+    await host.remove(boostDir(boostId));
+  }
+
+  async function duplicate(boostId: string): Promise<Boost> {
+    const source = get(boostId);
+    if (!source) throw new Error("Boost not found.");
+    const taken = new Set(boosts.map((entry) => entry.id));
+    const copy: Boost = {
+      ...source,
+      id: makeBoostId(source.name, taken, Math.random().toString(36).slice(2, 6)),
+      name: `${source.name} copy`.slice(0, LIMITS.MAX_NAME_CHARS),
+      zaps: source.zaps.map((zap) => ({ ...zap })),
+      rules: source.rules.map((rule) => ({ ...rule, candidates: [...rule.candidates], declarations: [...rule.declarations] })),
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    const result = await upsert(copy);
+    return result.boost;
+  }
+
+  async function resetEdits(boostId: string): Promise<Boost> {
+    const source = get(boostId);
+    if (!source) throw new Error("Boost not found.");
+    const result = await upsert(resetBoostEdits(source));
+    return result.boost;
+  }
+
+  async function newBoostForUrl(url: string): Promise<Boost> {
+    const hostName = hostOf(url);
+    if (!hostName) throw new Error("Open a website first, then create a Boost for it.");
+    const taken = new Set(boosts.map((entry) => entry.id));
+    const boost = defaultBoost({
+      id: makeBoostId(hostName, taken, Math.random().toString(36).slice(2, 6)),
+      name: hostName,
+      matches: [patternForHost(hostName, true)],
+    });
+    const result = await upsert(boost);
+    return result.boost;
+  }
+
+  async function toggleForUrl(url: string): Promise<Boost> {
+    const primary = primaryBoostForUrl(boosts, url);
+    if (!primary) return newBoostForUrl(url);
+    const result = await upsert({ ...primary, enabled: !primary.enabled });
+    return result.boost;
+  }
+
+  async function setAllOff(allOff: boolean): Promise<void> {
+    settings = { ...settings, allOff };
+    await host.storageSet(SETTINGS_KEY, settings);
+    applyAll();
+  }
+
+  async function setDir(nextDir: string): Promise<void> {
+    const clean = nextDir.trim().replace(/\/$/, "");
+    if (!clean) throw new Error("Folder path is empty.");
+    await host.mkdir(clean);
+    settings = { ...settings, dir: clean };
+    await host.storageSet(SETTINGS_KEY, settings);
+    dir = clean;
+    diskSnapshot.clear();
+    appliedSignatures.clear();
+    await loadAll();
+    applyAll();
+    await startWatching();
+  }
+
+  async function resetDir(): Promise<void> {
+    settings = { ...settings, dir: undefined };
+    await host.storageSet(SETTINGS_KEY, settings);
+    dir = defaultDir();
+    await host.mkdir(dir);
+    diskSnapshot.clear();
+    appliedSignatures.clear();
+    await loadAll();
+    applyAll();
+    await startWatching();
+  }
+
+  async function addZap(boostId: string, zap: Zap): Promise<Boost> {
+    const boost = get(boostId);
+    if (!boost) throw new Error("Boost not found.");
+    if (!validSelector(zap.selector)) throw new Error("That element cannot be zapped.");
+    const exists = boost.zaps.some(
+      (entry) => entry.selector === zap.selector && entry.relatedSelector === zap.relatedSelector,
+    );
+    if (exists) return boost;
+    const result = await upsert({ ...boost, zaps: [...boost.zaps, zap].slice(0, LIMITS.MAX_ZAPS) });
+    return result.boost;
+  }
+
+  async function addRule(boostId: string, rule: Rule): Promise<{ boost: Boost; index: number }> {
+    const boost = get(boostId);
+    if (!boost) throw new Error("Boost not found.");
+    const existing = boost.rules.findIndex((entry) => entry.selector === rule.selector);
+    if (existing >= 0) return { boost, index: existing };
+    const result = await upsert({ ...boost, rules: [...boost.rules, rule].slice(0, LIMITS.MAX_RULES) });
+    return { boost: result.boost, index: result.boost.rules.length - 1 };
+  }
+
+  async function startPick(boostId: string, mode: "zap" | "style"): Promise<{ tabId: string; host: string }> {
+    const boost = get(boostId);
+    if (!boost) throw new Error("Boost not found.");
+    const tab = host.activeTab();
+    if (!tab || !isWebUrl(tab.url)) throw new Error("Open the website in the active tab first.");
+    const pattern = boost.matches[0] ?? patternForHost(hostOf(tab.url), true);
+    host.registerScript({
+      id: PICKER_ID,
+      matches: [pattern],
+      excludeMatches: [],
+      code: PICKER_CODE,
+      runAt: "document_idle",
+      world: "ISOLATED",
+      allFrames: false,
+    });
+    host.broadcast(TOPIC_PICK_START, { mode });
+    await host.reloadTab(tab.id);
+    return { tabId: tab.id, host: hostOf(tab.url) };
+  }
+
+  function stopPick(): void {
+    try {
+      host.unregisterScript(PICKER_ID);
+    } catch {
+      // Picker may already be gone.
+    }
+  }
+
+  // Force a boost back in sync with its files: re-read from disk, reapply
+  // styles/scripts, and reload matching tabs so JS changes land too.
+  async function reloadBoost(boostId: string): Promise<{ boost: Boost; tabs: number }> {
+    await loadAll();
+    applyAll();
+    const boost = get(boostId);
+    if (!boost) throw new Error("That boost no longer exists on disk.");
+    const tabs = await reloadMatching(boost);
+    return { boost, tabs };
+  }
+
+  async function reloadMatching(boost: Boost): Promise<number> {
+    const tabs = host
+      .listTabs()
+      .filter((tab) => isWebUrl(tab.url) && boostsForUrl([boost], tab.url).length > 0)
+      .slice(0, 8);
+    for (const tab of tabs) {
+      try {
+        await host.reloadTab(tab.id);
+      } catch {
+        // Tab may have closed; keep reloading the rest.
+      }
+    }
+    return tabs.length;
+  }
+
+  async function importFromArc(): Promise<ImportResult> {
+    const home = host.paths().homeDir;
+    if (!home) return { imported: [], skipped: [], error: "Could not find your home folder." };
+    const arcDir = `${home}/Library/Application Support/Arc/boosts`;
+    if (!(await host.exists(arcDir))) {
+      return { imported: [], skipped: [], error: "No Arc boosts folder found on this Mac." };
+    }
+    const imported: string[] = [];
+    const skipped: string[] = [];
+    let entries: { name: string; kind: string }[] = [];
+    try {
+      entries = await host.readDir(arcDir);
+    } catch (error) {
+      return { imported: [], skipped: [], error: errorText(error) };
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith(".")) continue;
+      const folder = `${arcDir}/${entry.name}`;
+      const manifestText = await readOptional(`${folder}/manifest.json`);
+      if (!manifestText) continue;
+      let manifest: unknown;
+      try {
+        manifest = JSON.parse(manifestText);
+      } catch {
+        skipped.push(`${entry.name}: manifest.json is not valid JSON`);
+        continue;
+      }
+      const files: Record<string, string> = {};
+      const scripts = (manifest as Record<string, unknown>).content_scripts;
+      if (Array.isArray(scripts)) {
+        for (const script of scripts) {
+          if (!script || typeof script !== "object") continue;
+          const record = script as Record<string, unknown>;
+          for (const key of ["css", "js"] as const) {
+            const list = record[key];
+            if (!Array.isArray(list)) continue;
+            for (const file of list) {
+              if (typeof file === "string") files[file] = await readOptional(`${folder}/${file}`);
+            }
+          }
+        }
+      }
+      const taken = new Set(boosts.map((boost) => boost.id));
+      const boost = arcImportBoost(manifest, files, taken, Math.random().toString(36).slice(2, 6), Date.now());
+      if (!boost) {
+        skipped.push(`${entry.name}: no usable site pattern`);
+        continue;
+      }
+      const duplicateBoost = boosts.some(
+        (existing) =>
+          existing.name === boost.name &&
+          existing.matches.join("|") === boost.matches.join("|"),
+      );
+      if (duplicateBoost) {
+        skipped.push(`${boost.name}: already imported`);
+        continue;
+      }
+      if (boosts.length >= LIMITS.MAX_BOOSTS) {
+        skipped.push(`${boost.name}: boost limit reached`);
+        continue;
+      }
+      await upsert(boost);
+      imported.push(boost.name);
+    }
+    return { imported, skipped };
+  }
+
+  return {
+    init,
+    refresh,
+    list,
+    get,
+    upsert,
+    remove,
+    duplicate,
+    resetEdits,
+    newBoostForUrl,
+    toggleForUrl,
+    setAllOff,
+    setDir,
+    resetDir,
+    addZap,
+    addRule,
+    startPick,
+    stopPick,
+    reloadMatching,
+    reloadBoost,
+    importFromArc,
+    openPanel,
+    closePanel,
+    togglePanel,
+    panelOpen: () => panelHandle !== null,
+    panelOpens: () => panelOpens,
+    dir: () => dir,
+    defaultDir,
+    settings: () => ({ ...settings }),
+    problems: () => [...problems],
+    boostDir,
+  };
+}
+
+export type Engine = ReturnType<typeof createEngine>;

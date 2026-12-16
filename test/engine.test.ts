@@ -1,0 +1,306 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createEngine, type Host, type ScriptRegistration, type StyleRegistration, type TabLike } from "../src/engine.ts";
+
+function fakeHost() {
+  const files = new Map<string, string>();
+  const dirs = new Set<string>(["/cfg", "/home", "/home/Library/Application Support/Arc/boosts"]);
+  const storage = new Map<string, unknown>();
+  const styles = new Map<string, StyleRegistration>();
+  const scripts = new Map<string, ScriptRegistration>();
+  const siteThemes = new Map<string, unknown>();
+  const reloads: string[] = [];
+  const broadcasts: { topic: string; payload: unknown }[] = [];
+  const docks = new Map<number, { id: string; title: string; edge: string; view: string }>();
+  let nextHandle = 100;
+  const tabs: TabLike[] = [
+    { id: "tab-1", url: "https://www.wikipedia.org/wiki/Boost", title: "Boost", favicon: null },
+    { id: "tab-2", url: "https://example.com/", title: "Example", favicon: null },
+  ];
+
+  const host: Host = {
+    storageGet: async (key) => storage.get(key) ?? null,
+    storageSet: async (key, value) => {
+      storage.set(key, value);
+    },
+    paths: () => ({ storageDir: "/storage", pluginDir: "/plugin", homeDir: "/home", configDir: "/cfg" }),
+    readDir: async (path) => {
+      const prefix = `${path.replace(/\/$/, "")}/`;
+      const names = new Map<string, string>();
+      for (const file of files.keys()) {
+        if (!file.startsWith(prefix)) continue;
+        const rest = file.slice(prefix.length);
+        const [first, ...more] = rest.split("/");
+        names.set(first, more.length > 0 ? "directory" : "file");
+      }
+      for (const dir of dirs) {
+        if (dir.startsWith(prefix)) {
+          const first = dir.slice(prefix.length).split("/")[0];
+          if (first) names.set(first, "directory");
+        }
+      }
+      return [...names.entries()].map(([name, kind]) => ({ name, kind }));
+    },
+    readText: async (path) => {
+      const value = files.get(path);
+      if (value === undefined) throw new Error(`no such file: ${path}`);
+      return value;
+    },
+    writeText: async (path, text) => {
+      files.set(path, text);
+    },
+    mkdir: async (path) => {
+      dirs.add(path);
+    },
+    remove: async (path) => {
+      for (const file of [...files.keys()]) {
+        if (file === path || file.startsWith(`${path}/`)) files.delete(file);
+      }
+      dirs.delete(path);
+    },
+    exists: async (path) => files.has(path) || dirs.has(path),
+    watch: async () => 1,
+    unwatch: () => {},
+    openPath: async () => {},
+    registerStyle: (style) => {
+      styles.set(style.id, style);
+      return style.id;
+    },
+    unregisterStyle: (id) => styles.delete(id),
+    registerScript: (script) => {
+      scripts.set(script.id, script);
+      return script.id;
+    },
+    unregisterScript: (id) => scripts.delete(id),
+    listRegistrations: () => ({
+      scripts: [...scripts.keys()].map((id) => ({ id })),
+      styles: [...styles.keys()].map((id) => ({ id })),
+    }),
+    applyForSite: (site, spec) => {
+      if (spec === null) siteThemes.delete(site);
+      else siteThemes.set(site, spec);
+      return true;
+    },
+    activeTab: () => tabs[0],
+    listTabs: () => tabs,
+    reloadTab: async (tabId) => {
+      reloads.push(tabId);
+    },
+    broadcast: (topic, payload) => {
+      broadcasts.push({ topic, payload });
+      return 1;
+    },
+    notify: async () => {},
+    registerDock: async (options) => {
+      docks.set(nextHandle, options);
+      return nextHandle++;
+    },
+    unregisterMount: async (handle) => docks.delete(handle),
+  };
+
+  return { host, files, dirs, storage, styles, scripts, siteThemes, reloads, broadcasts, docks };
+}
+
+test("init seeds disabled examples and registers nothing for them", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  const result = await engine.init();
+  assert.equal(result.boosts.length, 2);
+  assert.equal(fake.styles.size, 0);
+  assert.equal(fake.scripts.size, 0);
+  assert.ok(fake.files.has("/cfg/boosts/example-wikipedia-reading/boost.json"));
+  assert.ok(fake.files.has("/cfg/boosts/example-wikipedia-reading/styles.css"));
+});
+
+test("enabling a boost registers style, script, and chrome tint; disabling removes them", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const boost = await engine.newBoostForUrl("https://www.wikipedia.org/wiki/Boost");
+  const enabled = await engine.upsert({
+    ...boost,
+    tint: "#f7f1e3",
+    tintChrome: true,
+    js: "console.log('boosted');",
+  });
+  assert.deepEqual(enabled.errors, []);
+  assert.equal(fake.styles.size, 1);
+  assert.equal(fake.scripts.size, 1);
+  assert.ok(fake.siteThemes.has("*.wikipedia.org"));
+
+  await engine.upsert({ ...enabled.boost, enabled: false });
+  assert.equal(fake.styles.size, 0);
+  assert.equal(fake.scripts.size, 0);
+  assert.equal(fake.siteThemes.size, 0);
+});
+
+test("toggleForUrl creates then toggles the site boost", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const created = await engine.toggleForUrl("https://example.com/page");
+  assert.equal(created.enabled, true);
+  const toggled = await engine.toggleForUrl("https://example.com/other");
+  assert.equal(toggled.id, created.id);
+  assert.equal(toggled.enabled, false);
+});
+
+test("external file edits flow back through refresh", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const boost = await engine.newBoostForUrl("https://example.com/");
+  fake.files.set(`/cfg/boosts/${boost.id}/styles.css`, "h1 { color: teal !important; }");
+  const list = await engine.refresh();
+  const reloaded = list.find((entry) => entry.id === boost.id);
+  assert.match(reloaded?.css ?? "", /color: teal/);
+  const style = [...fake.styles.values()][0];
+  assert.match(style.css, /color: teal/);
+});
+
+test("zaps and rules persist to boost.json and regenerate CSS", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const boost = await engine.newBoostForUrl("https://example.com/");
+  await engine.addZap(boost.id, {
+    selector: ".promo",
+    relatedSelector: ".promo",
+    useRelated: false,
+    relatedCount: 3,
+    label: "div.promo",
+  });
+  const ruled = await engine.addRule(boost.id, {
+    selector: "article",
+    candidates: ["article"],
+    declarations: ["max-width: 720px !important;"],
+    label: "article",
+  });
+  assert.equal(ruled.index, 0);
+  const saved = JSON.parse(fake.files.get(`/cfg/boosts/${boost.id}/boost.json`) ?? "{}") as {
+    zaps: unknown[];
+    rules: unknown[];
+  };
+  assert.equal(saved.zaps.length, 1);
+  assert.equal(saved.rules.length, 1);
+  const style = [...fake.styles.values()][0];
+  assert.match(style.css, /\.promo \{\n  display: none !important;/);
+  assert.match(style.css, /max-width: 720px/);
+});
+
+test("startPick registers the picker and reloads the active tab", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const boost = await engine.newBoostForUrl("https://www.wikipedia.org/wiki/Boost");
+  const started = await engine.startPick(boost.id, "zap");
+  assert.equal(started.tabId, "tab-1");
+  assert.ok(fake.scripts.has("boosts-picker"));
+  assert.deepEqual(fake.reloads, ["tab-1"]);
+  assert.equal(fake.broadcasts[0].topic, "boosts:pick-start");
+  engine.stopPick();
+  assert.equal(fake.scripts.has("boosts-picker"), false);
+});
+
+test("kill switch unregisters everything until turned back off", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const boost = await engine.newBoostForUrl("https://example.com/");
+  await engine.upsert({ ...boost, tint: "#e6eefc" });
+  assert.equal(fake.styles.size, 1);
+  await engine.setAllOff(true);
+  assert.equal(fake.styles.size, 0);
+  await engine.setAllOff(false);
+  assert.equal(fake.styles.size, 1);
+});
+
+test("Arc import reads extension folders and dedupes", async () => {
+  const fake = fakeHost();
+  const arcFolder = "/home/Library/Application Support/Arc/boosts/abc123";
+  fake.dirs.add(arcFolder);
+  fake.files.set(
+    `${arcFolder}/manifest.json`,
+    JSON.stringify({
+      name: "Calm Example",
+      content_scripts: [{ matches: ["https://example.com/*"], css: ["styles.css"], js: ["script.js"] }],
+    }),
+  );
+  fake.files.set(`${arcFolder}/styles.css`, "body { background: #fafafa; }");
+  fake.files.set(`${arcFolder}/script.js`, "console.log('arc');");
+
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const first = await engine.importFromArc();
+  assert.deepEqual(first.imported, ["Calm Example"]);
+  const imported = engine.list().find((boost) => boost.name === "Calm Example");
+  assert.ok(imported);
+  assert.match(imported.css, /#fafafa/);
+  assert.match(imported.js, /console\.log/);
+
+  const second = await engine.importFromArc();
+  assert.deepEqual(second.imported, []);
+  assert.match(second.skipped[0], /already imported/);
+});
+
+test("panel opens on init and toggles closed and open", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  assert.equal(engine.panelOpen(), true);
+  assert.equal(fake.docks.size, 1);
+  assert.equal([...fake.docks.values()][0].id, "boosts.dock");
+
+  assert.equal(await engine.togglePanel(), false);
+  assert.equal(engine.panelOpen(), false);
+  assert.equal(fake.docks.size, 0);
+
+  assert.equal(await engine.togglePanel(), true);
+  assert.equal(fake.docks.size, 1);
+
+  assert.equal(await engine.closePanel(), true);
+  assert.equal(await engine.closePanel(), true);
+  assert.equal(await engine.openPanel(), true);
+  assert.equal(await engine.openPanel(), true);
+  assert.equal(fake.docks.size, 1);
+  // Opens counter only moves on closed -> open transitions (panel uses it
+  // to auto-select the current site's boost on reopen).
+  assert.equal(engine.panelOpens(), 3);
+});
+
+test("reloadBoost re-reads files from disk and refreshes matching tabs", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const boost = await engine.newBoostForUrl("https://www.wikipedia.org/wiki/Boost");
+  await engine.upsert({ ...boost, tint: "#e6eefc" });
+  assert.match(fake.styles.get(`boost-${boost.id}-style`)?.css ?? "", /#e6eefc/);
+
+  // Simulate an external edit: change styles.css and boost.json on "disk".
+  fake.files.set(`/cfg/boosts/${boost.id}/styles.css`, "h1 { color: crimson; }");
+  const onDisk = JSON.parse(fake.files.get(`/cfg/boosts/${boost.id}/boost.json`) ?? "{}");
+  onDisk.tint = "#f7f1e3";
+  fake.files.set(`/cfg/boosts/${boost.id}/boost.json`, JSON.stringify(onDisk));
+
+  const { boost: reloaded, tabs } = await engine.reloadBoost(boost.id);
+  assert.equal(reloaded.tint, "#f7f1e3");
+  assert.match(fake.styles.get(`boost-${boost.id}-style`)?.css ?? "", /crimson/);
+  assert.equal(tabs, 1);
+  assert.deepEqual(fake.reloads, ["tab-1"]);
+
+  await assert.rejects(() => engine.reloadBoost("no-such-boost"), /no longer exists/);
+});
+
+test("remove deletes files and registrations", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const boost = await engine.newBoostForUrl("https://example.com/");
+  await engine.upsert({ ...boost, tint: "#e6eefc", js: "console.log(1);" });
+  assert.equal(fake.styles.size, 1);
+  await engine.remove(boost.id);
+  assert.equal(fake.styles.size, 0);
+  assert.equal(fake.scripts.size, 0);
+  assert.equal(fake.files.has(`/cfg/boosts/${boost.id}/boost.json`), false);
+  assert.equal(engine.get(boost.id), null);
+});
