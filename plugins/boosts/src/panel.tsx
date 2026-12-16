@@ -170,16 +170,24 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
   // The open page: Ardia's active-tab call first; if it comes back empty
   // (mid-navigation, focus quirks), fall back to the tab list, preferring
   // tabs flagged active and then the most recently used one.
+  const diagRef = cx.useRef<{ activeUrl: string; tabs: number }>({ activeUrl: "", tabs: -1 });
   const detectTab = (): TabLike | null => {
     const direct = active() as TabLike | null;
-    if (direct && direct.url) return direct;
+    if (direct) {
+      diagRef.current = { activeUrl: direct.url ?? "", tabs: -1 };
+      return direct;
+    }
     const all = ((list() as (TabLike & { active?: boolean; lastActiveAt?: number })[]) ?? []).filter((entry) => entry && entry.url);
+    diagRef.current = { activeUrl: "", tabs: all.length };
     const actives = all.filter((entry) => entry.active);
     const pool = actives.length > 0 ? actives : all;
     pool.sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0));
-    return pool[0] ?? direct;
+    return pool[0] ?? null;
   };
   const [tab, setTab] = cx.useState<TabLike | null>(() => detectTab());
+  const [diag, setDiag] = cx.useState<string>(() =>
+    diagRef.current.tabs >= 0 ? `active tab: none reported · ${diagRef.current.tabs} tabs seen` : `active tab: ${diagRef.current.activeUrl || "(empty URL)"}`,
+  );
   const [selectedId, setSelectedId] = cx.useState<string>("");
   const [selectedRule, setSelectedRule] = cx.useState<number>(-1);
   const [search, setSearch] = cx.useState<string>("");
@@ -322,6 +330,9 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
         if (JSON.stringify(list) !== boostsJson.current) refreshList(list);
         const currentTab = detectTab();
         setTab((previous) => (previous?.url === currentTab?.url && previous?.id === currentTab?.id ? previous : currentTab));
+        const nextDiag =
+          diagRef.current.tabs >= 0 ? `active tab: none reported · ${diagRef.current.tabs} tabs seen` : `active tab: ${diagRef.current.activeUrl || "(empty URL)"}`;
+        setDiag((previous) => (previous === nextDiag ? previous : nextDiag));
       });
     }, 2000);
   };
@@ -417,7 +428,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
       <div class="relative flex flex-col gap-1.5 px-3 py-1.5 border-b border-border">
         <div class="flex flex-row items-center gap-2">
           <div
-            class={`flex-1 min-w-0 truncate text-sm font-semibold ${popped ? "cursor-move" : ""}`}
+            class={`flex-auto min-w-0 truncate text-sm font-semibold ${popped ? "cursor-move" : ""}`}
             onMouseDown={dragStart("move")}
           >
             Boosts · {onCount} on · {boosts.length} boosts
@@ -463,7 +474,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
         {status.text ? (
           <div class="flex flex-row items-center gap-2">
             <div class={`size-2 rounded-full shrink-0 ${status.kind === "error" ? "bg-danger" : status.kind === "info" ? "bg-accent" : "bg-success"}`} />
-            <div class={`text-xs truncate ${status.kind === "error" ? "text-danger" : "text-muted"}`}>{status.text}</div>
+            <div class={`text-xs truncate flex-auto min-w-0 ${status.kind === "error" ? "text-danger" : "text-muted"}`}>{status.text}</div>
           </div>
         ) : null}
       </div>
@@ -484,7 +495,10 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
               </div>
             </div>
           ) : (
-            <div class="text-xs text-muted w-full">No web page in the active tab. Open a site, then boost it from here.</div>
+            <div class="flex flex-col gap-1 w-full">
+              <div class="text-xs text-muted w-full">No web page in the active tab. Open a site, then boost it from here.</div>
+              <div class="text-xs text-muted truncate">Tab check — {diag}</div>
+            </div>
           )}
           {siteBoosts.length === 0 && tab && isWebUrl(tab.url) ? (
             <div class="flex flex-col gap-2 w-full">
@@ -743,7 +757,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                   <div class="text-xs text-muted w-full">Zapped elements — Restore brings one back</div>
                   {selected.zaps.map((zap, index) => (
                     <div key={`${zap.selector}-${index}`} class="flex flex-row items-center gap-2 rounded-lg border border-border bg-background px-2.5 py-1.5">
-                      <div class="text-xs truncate flex-1">{zap.label}</div>
+                      <div class="text-xs truncate flex-auto min-w-0">{zap.label}</div>
                       {zap.relatedSelector && zap.relatedCount > 1 ? (
                         <Segmented
                           value={zap.useRelated ? "all" : "one"}
@@ -780,7 +794,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                   }`}
                   onClick={() => setSelectedRule(index === selectedRule ? -1 : index)}
                 >
-                  <div class="text-xs font-medium truncate flex-1">{entry.label}</div>
+                  <div class="text-xs font-medium truncate flex-auto min-w-0">{entry.label}</div>
                   <Badge label={`${entry.declarations.length} decl`} />
                   <div class="text-xs text-muted w-full">{index === selectedRule ? "▾" : "›"}</div>
                 </div>
@@ -805,7 +819,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                   ) : null}
                   {rule.declarations.map((declaration) => (
                     <div key={declaration} class="flex flex-row items-center gap-2">
-                      <div class="text-xs font-mono truncate flex-1">{declaration}</div>
+                      <div class="text-xs font-mono truncate flex-auto min-w-0">{declaration}</div>
                       <Btn
                         label="×"
                         quiet
@@ -996,7 +1010,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
       <div class="flex flex-col gap-2 w-full">
         <div class="flex flex-row items-center gap-2 px-0.5 w-full">
           <div class="text-xs font-semibold text-muted uppercase whitespace-nowrap">All boosts</div>
-          <div class="text-xs text-muted truncate flex-1">plain files — see Folder below</div>
+          <div class="text-xs text-muted truncate flex-auto min-w-0">plain files — see Folder below</div>
           <Btn
             label={listOpen || search.trim() ? "Hide" : `Show (${boosts.length})`}
             quiet
@@ -1028,7 +1042,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                   }}
                 >
                   <Favicon url={`https://${host}`} size={14} />
-                  <div class="text-xs font-medium truncate flex-1 min-w-0">{boost.name}</div>
+                  <div class="text-xs font-medium truncate flex-auto min-w-0">{boost.name}</div>
                   <div class="text-xs text-muted truncate max-w-[180px]">
                     {host}
                     {badges.length > 0 ? ` · ${badges.join(" · ")}` : ""}
