@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/ardia-logo-dark.svg">
+    <img src="assets/ardia-logo-light.svg" alt="Ardia" width="180">
+  </picture>
+</p>
+
 # Ardia Plugins
 
 Personal plugins for the [Ardia browser](https://ardia.dev), built against
