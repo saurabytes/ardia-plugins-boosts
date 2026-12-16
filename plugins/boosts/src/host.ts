@@ -7,7 +7,7 @@ import { applyForSite } from "ardia/theme";
 import { active, list as listTabsHost } from "ardia/tabs";
 import { call } from "ardia/browser";
 import { broadcast } from "ardia/extensions";
-import { notify, registerDock, unregister } from "ardia/chrome";
+import { notify, registerDock, registerSlot, unregister } from "ardia/chrome";
 import { changed, exists, mkdir, paths, readDir, readText, remove, unwatch, watch, writeText } from "ardia/fs";
 import { spawn } from "ardia/process";
 import type { Host, TabLike } from "./engine.ts";
@@ -66,5 +66,6 @@ export const realHost: Host = {
   broadcast: (topic, payload) => broadcast(topic, payload),
   notify: (title, body) => notify(title, body),
   registerDock: (options) => registerDock(options),
+  registerSlot: (options) => registerSlot(options),
   unregisterMount: (handle) => unregister(handle),
 };

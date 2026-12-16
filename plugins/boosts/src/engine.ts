@@ -77,6 +77,7 @@ export interface Host {
   broadcast(topic: string, payload: unknown): number;
   notify(title: string, body: string): Promise<void>;
   registerDock(options: { id: string; title: string; edge: string; view: string }): Promise<number>;
+  registerSlot(options: { slot: string; view: string; export?: string; props?: unknown }): Promise<number>;
   unregisterMount(handle: number): Promise<boolean>;
 }
 
@@ -141,9 +142,63 @@ export function createEngine(host: Host) {
   }
 
   async function togglePanel(): Promise<boolean> {
+    if (poppedHandle !== null) {
+      await dockBack();
+      return false;
+    }
     if (panelHandle !== null) {
       await closePanel();
       return false;
+    }
+    return openPanel();
+  }
+
+  // Pop-out: the panel floats as a card in the content.overlay slot
+  // (Ardia has no plugin-window API; the overlay slot is the floating
+  // surface). Docking back re-registers the dock and counts as a reopen.
+  let poppedHandle: number | null = null;
+
+  function isPopped(): boolean {
+    return poppedHandle !== null;
+  }
+
+  async function popOut(): Promise<boolean> {
+    if (poppedHandle !== null) return true;
+    try {
+      poppedHandle = await host.registerSlot({
+        slot: "content.overlay",
+        view: "src/panel.tsx",
+        export: "default",
+        props: { popped: true },
+      });
+    } catch {
+      poppedHandle = null;
+      return false;
+    }
+    await closePanel();
+    return true;
+  }
+
+  async function closePopped(): Promise<boolean> {
+    if (poppedHandle === null) return true;
+    const handle = poppedHandle;
+    poppedHandle = null;
+    try {
+      return await host.unregisterMount(handle);
+    } catch {
+      return false;
+    }
+  }
+
+  async function dockBack(): Promise<boolean> {
+    if (poppedHandle !== null) {
+      const handle = poppedHandle;
+      poppedHandle = null;
+      try {
+        await host.unregisterMount(handle);
+      } catch {
+        // Overlay may already be gone.
+      }
     }
     return openPanel();
   }
@@ -670,6 +725,10 @@ export function createEngine(host: Host) {
     openPanel,
     closePanel,
     togglePanel,
+    popOut,
+    dockBack,
+    closePopped,
+    isPopped,
     panelOpen: () => panelHandle !== null,
     panelOpens: () => panelOpens,
     dir: () => dir,

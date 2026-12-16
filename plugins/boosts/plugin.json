@@ -1,0 +1,65 @@
+{
+  "apiVersion": 1,
+  "capabilities": {
+    "browser": true,
+    "chrome": true,
+    "clipboard": true,
+    "fs": true,
+    "process": [
+      "open"
+    ],
+    "scripts": true,
+    "shortcuts": true,
+    "storage": true,
+    "tabs": true,
+    "uiOverrides": true
+  },
+  "contributes": {
+    "commands": [
+      {
+        "id": "boosts.toggle-panel",
+        "title": "Boosts: Toggle Panel"
+      },
+      {
+        "id": "boosts.toggle-site",
+        "title": "Boosts: Toggle Boost for This Site"
+      },
+      {
+        "id": "boosts.zap",
+        "title": "Boosts: Zap Element on This Site"
+      },
+      {
+        "id": "boosts.style-element",
+        "title": "Boosts: Style Element on This Site"
+      },
+      {
+        "id": "boosts.new-site",
+        "title": "Boosts: New Boost for This Site"
+      }
+    ],
+    "shortcuts": [
+      {
+        "command": "boosts.toggle-site",
+        "keys": "mod-alt-b"
+      },
+      {
+        "command": "boosts.toggle-panel",
+        "keys": "mod-shift-b"
+      }
+    ],
+    "slots": [
+      {
+        "export": "PagePanel",
+        "mode": "append",
+        "slot": "menus.page",
+        "view": "src/panel.tsx"
+      }
+    ]
+  },
+  "description": "Arc-style Boosts for Ardia: per-site CSS overrides with color, font, zap, element rules, and custom CSS/JS \u2014 stored as plain files you can keep in git.",
+  "id": "boosts",
+  "main": "src/main.ts",
+  "manifest": 3,
+  "name": "Boosts",
+  "version": "0.1.2"
+}

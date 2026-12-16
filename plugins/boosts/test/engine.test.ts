@@ -12,6 +12,7 @@ function fakeHost() {
   const reloads: string[] = [];
   const broadcasts: { topic: string; payload: unknown }[] = [];
   const docks = new Map<number, { id: string; title: string; edge: string; view: string }>();
+  const slots = new Map<number, { slot: string; view: string; export?: string; props?: unknown }>();
   let nextHandle = 100;
   const tabs: TabLike[] = [
     { id: "tab-1", url: "https://www.wikipedia.org/wiki/Boost", title: "Boost", favicon: null },
@@ -91,14 +92,18 @@ function fakeHost() {
       return 1;
     },
     notify: async () => {},
+    registerSlot: async (options) => {
+      slots.set(nextHandle, options);
+      return nextHandle++;
+    },
     registerDock: async (options) => {
       docks.set(nextHandle, options);
       return nextHandle++;
     },
-    unregisterMount: async (handle) => docks.delete(handle),
+    unregisterMount: async (handle) => docks.delete(handle) || slots.delete(handle),
   };
 
-  return { host, files, dirs, storage, styles, scripts, siteThemes, reloads, broadcasts, docks };
+  return { host, files, dirs, storage, styles, scripts, siteThemes, reloads, broadcasts, docks, slots };
 }
 
 test("init seeds disabled examples and registers nothing for them", async () => {
@@ -307,6 +312,35 @@ test("startPick arms the pending pick for both entry paths", async () => {
   engine.stopPick();
   assert.equal(engine.pendingPick(), null);
   assert.equal(fake.scripts.has("boosts-picker"), false);
+});
+
+test("popOut floats the panel in the overlay slot; dockBack returns it", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  assert.equal(fake.docks.size, 1);
+  assert.equal(engine.isPopped(), false);
+
+  assert.equal(await engine.popOut(), true);
+  assert.equal(engine.isPopped(), true);
+  assert.equal(fake.docks.size, 0);
+  assert.equal(fake.slots.size, 1);
+  assert.equal([...fake.slots.values()][0].slot, "content.overlay");
+  assert.deepEqual([...fake.slots.values()][0].props, { popped: true });
+
+  // Toggle while popped docks back instead of closing.
+  const opensBefore = engine.panelOpens();
+  assert.equal(await engine.togglePanel(), false);
+  assert.equal(engine.isPopped(), false);
+  assert.equal(fake.slots.size, 0);
+  assert.equal(fake.docks.size, 1);
+  assert.equal(engine.panelOpens(), opensBefore + 1);
+
+  // Pop out again, then dock back explicitly.
+  assert.equal(await engine.popOut(), true);
+  assert.equal(await engine.dockBack(), true);
+  assert.equal(fake.docks.size, 1);
+  assert.equal(fake.slots.size, 0);
 });
 
 test("remove deletes files and registrations", async () => {
