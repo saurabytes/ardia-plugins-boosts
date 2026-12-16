@@ -332,6 +332,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
             setOpenSection("rules");
             say(payload.mode === "copy" ? "Styles copied into a new rule — tweak the declarations to override." : "Rule added — add declarations below to style it.");
           } else {
+            setEditorOpen(true);
             setOpenSection("zap");
             say("Element hidden. Click more, or Done in the page bar.");
           }
@@ -985,8 +986,6 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                   </div>
                 </div>
               ) : null}
-            </div>
-
             </Disclosure>
 
             <Divider />
