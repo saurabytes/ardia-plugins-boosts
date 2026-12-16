@@ -99,8 +99,8 @@ export default function ReaderPanel(_props: {}, cx: ViewContext<{}>) {
         <div class="flex flex-col gap-2 px-5 py-4 border-b border-border shrink-0">
           <div class="flex flex-row items-start gap-2">
             <div class="flex flex-col flex-1 min-w-0 gap-0.5">
-              <div class="text-lg font-semibold">{article?.title || "Reader"}</div>
-              <div class="text-xs text-muted truncate">{meta || "Reading view"}</div>
+              <div class="text-lg font-semibold w-full">{article?.title || "Reader"}</div>
+              <div class="text-xs text-muted w-full truncate">{meta || "Reading view"}</div>
             </div>
             <SizePicker
               value={state.fontSize}
@@ -121,7 +121,7 @@ export default function ReaderPanel(_props: {}, cx: ViewContext<{}>) {
             ) : null}
             <Btn label="Close" quiet onClick={() => void engine.close()} />
           </div>
-          {notice ? <div class="text-xs text-muted">{notice}</div> : null}
+          {notice ? <div class="text-xs text-muted w-full">{notice}</div> : null}
         </div>
 
         <div class="flex-1 min-h-0 overflow-y-scroll px-5 py-4">
@@ -149,7 +149,7 @@ export default function ReaderPanel(_props: {}, cx: ViewContext<{}>) {
         </div>
 
         <div class="flex flex-row items-center gap-2 px-5 py-2 border-t border-border shrink-0">
-          <div class="text-xs text-muted flex-1">⇧⌘R toggles Reader · navigating away closes it</div>
+          <div class="flex-1 min-w-0"><div class="text-xs text-muted">⇧⌘R toggles Reader · navigating away closes it</div></div>
           {article ? <div class="text-xs text-muted">{article.blocks.length} blocks</div> : null}
         </div>
       </div>

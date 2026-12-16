@@ -32,8 +32,8 @@ function Btn(props: { label: string; onClick: () => void; primary?: boolean; dan
 
 function SectionTitle(props: { title: string; hint?: string }) {
   return (
-    <div class="flex flex-row items-baseline gap-2 px-0.5">
-      <div class="text-xs font-semibold text-muted uppercase">{props.title}</div>
+    <div class="flex flex-row items-baseline gap-2 px-0.5 w-full">
+      <div class="text-xs font-semibold text-muted uppercase whitespace-nowrap">{props.title}</div>
       {props.hint ? <div class="text-xs text-muted truncate">{props.hint}</div> : null}
     </div>
   );
@@ -82,8 +82,8 @@ function PrRow(props: { pr: PrView; now: number }) {
     >
       <div class={`size-2.5 rounded-full shrink-0 ${checkDotClass(pr.checks)}`} />
       <div class="flex flex-col flex-1 min-w-0 gap-0.5">
-        <div class="text-sm font-medium truncate">{pr.title}</div>
-        <div class="text-xs text-muted truncate">
+        <div class="text-sm font-medium w-full truncate">{pr.title}</div>
+        <div class="text-xs text-muted w-full truncate">
           {pr.repo}#{pr.number} · {pr.author} · {checkLabel(pr.checks)}
         </div>
       </div>
@@ -150,8 +150,8 @@ export default function GitHubCompanionPanel(_props: {}, cx: ViewContext<{}>) {
         <div class="relative flex flex-col gap-2 px-3 py-3 border-b border-border">
           <div class="flex flex-row items-center gap-2">
             <div class="flex flex-col flex-1 min-w-0">
-              <div class="text-base font-semibold">GitHub Companion</div>
-              <div class="text-xs text-muted truncate">
+              <div class="text-base font-semibold w-full">GitHub Companion</div>
+              <div class="text-xs text-muted w-full truncate">
                 {snap.tokenPresent
                   ? snap.login
                     ? `${snap.login} · ${snap.mine.length} mine · ${snap.review.length} to review${failingCount > 0 ? ` · ${failingCount} failing` : ""}`
@@ -168,7 +168,7 @@ export default function GitHubCompanionPanel(_props: {}, cx: ViewContext<{}>) {
             />
             <Btn label="Close" onClick={() => void engine.closePanel()} />
           </div>
-          <div class="text-xs text-muted">
+          <div class="text-xs text-muted w-full">
             {snap.lastUpdatedAt
               ? `Updated ${formatClock(snap.lastUpdatedAt)} · refreshes every 5 minutes · reopen with ⇧⌘G`
               : "Reopen with ⇧⌘G or “GitHub Companion: Toggle Panel”."}
@@ -176,13 +176,13 @@ export default function GitHubCompanionPanel(_props: {}, cx: ViewContext<{}>) {
           {snap.error ? (
             <div class="flex flex-row items-center gap-2">
               <div class="size-2 rounded-full bg-danger shrink-0" />
-              <div class="text-xs text-danger">{snap.error}</div>
+              <div class="flex-1 min-w-0"><div class="text-xs text-danger">{snap.error}</div></div>
             </div>
           ) : null}
           {status.text ? (
             <div class="flex flex-row items-center gap-2">
               <div class={`size-2 rounded-full shrink-0 ${status.kind === "error" ? "bg-danger" : status.kind === "info" ? "bg-accent" : "bg-success"}`} />
-              <div class={`text-xs ${status.kind === "error" ? "text-danger" : "text-muted"}`}>{status.text}</div>
+              <div class="flex-1 min-w-0"><div class={`text-xs ${status.kind === "error" ? "text-danger" : "text-muted"}`}>{status.text}</div></div>
             </div>
           ) : null}
         </div>
@@ -193,7 +193,7 @@ export default function GitHubCompanionPanel(_props: {}, cx: ViewContext<{}>) {
           <SectionTitle title="My PRs" hint={snap.mine.length > 0 ? "failing first · click to open" : undefined} />
           {snap.mine.length === 0 ? (
             <Card>
-              <div class="text-xs text-muted">
+              <div class="text-xs text-muted w-full">
                 {snap.tokenPresent ? "No open PRs of yours in the watched repos." : "Save a token below and your open PRs will appear here."}
               </div>
             </Card>
@@ -210,7 +210,7 @@ export default function GitHubCompanionPanel(_props: {}, cx: ViewContext<{}>) {
           <SectionTitle title="Review requested" hint={snap.review.length > 0 ? "waiting on you" : undefined} />
           {snap.review.length === 0 ? (
             <Card>
-              <div class="text-xs text-muted">{snap.tokenPresent ? "Nothing is waiting on your review." : "Reviews requested from you will appear here."}</div>
+              <div class="text-xs text-muted w-full">{snap.tokenPresent ? "Nothing is waiting on your review." : "Reviews requested from you will appear here."}</div>
             </Card>
           ) : (
             <div class="flex flex-col gap-1.5">
@@ -227,7 +227,7 @@ export default function GitHubCompanionPanel(_props: {}, cx: ViewContext<{}>) {
             {snap.tokenPresent ? (
               <div class="flex flex-row items-center gap-2">
                 <div class="size-2 rounded-full bg-success shrink-0" />
-                <div class="text-xs flex-1">Token saved{snap.login ? ` · ${snap.login}` : ""}. Paste a new one to replace it.</div>
+                <div class="flex-1 min-w-0"><div class="text-xs">Token saved{snap.login ? ` · ${snap.login}` : ""}. Paste a new one to replace it.</div></div>
                 <Btn
                   label="Remove"
                   danger
@@ -240,7 +240,7 @@ export default function GitHubCompanionPanel(_props: {}, cx: ViewContext<{}>) {
                 />
               </div>
             ) : (
-              <div class="text-xs text-muted">
+              <div class="text-xs text-muted w-full">
                 Create a fine-grained personal access token with read-only Pull requests, Checks, and Contents access, then paste it here. It is stored in the macOS keychain, never in files.
               </div>
             )}
@@ -281,13 +281,13 @@ export default function GitHubCompanionPanel(_props: {}, cx: ViewContext<{}>) {
             <div class="flex flex-row">
               <Btn label="Save repos" onClick={() => saveRepos(reposDraft)} />
             </div>
-            <div class="text-xs text-muted">
+            <div class="text-xs text-muted w-full">
               “My PRs” comes from GitHub search; watched repos supply check status and catch review requests. Checks show the latest run rollup per PR (green passing, red failing, amber running).
             </div>
             {snap.problems.map((problem) => (
               <div key={problem} class="flex flex-row items-center gap-2">
                 <div class="size-2 rounded-full bg-danger shrink-0" />
-                <div class="text-xs text-danger">{problem}</div>
+                <div class="flex-1 min-w-0"><div class="text-xs text-danger">{problem}</div></div>
               </div>
             ))}
           </Card>

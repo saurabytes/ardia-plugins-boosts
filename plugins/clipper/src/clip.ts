@@ -45,10 +45,20 @@ export function patternForHost(host: string): string {
   return `*://*.${base}/*`;
 }
 
+// Ardia's QuickJS plugin VM has no URL global (the v0.1.6 lesson), so
+// every non-core global is treated as suspect: String.prototype.normalize
+// is core ES2015 and QuickJS ships it, but slugify must never throw on a
+// runtime that lacks it — a clip save failing beats a slightly worse slug.
+function stripDiacritics(text: string): string {
+  try {
+    return text.normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
+  } catch {
+    return text;
+  }
+}
+
 export function slugify(title: string): string {
-  const slug = title
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
+  const slug = stripDiacritics(title)
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")

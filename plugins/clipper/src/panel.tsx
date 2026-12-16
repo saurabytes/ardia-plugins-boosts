@@ -49,8 +49,8 @@ function Badge(props: { label: string }) {
 
 function SectionTitle(props: { title: string; hint?: string }) {
   return (
-    <div class="flex flex-row items-baseline gap-2 px-0.5">
-      <div class="text-xs font-semibold text-muted uppercase">{props.title}</div>
+    <div class="flex flex-row items-baseline gap-2 px-0.5 w-full">
+      <div class="text-xs font-semibold text-muted uppercase whitespace-nowrap">{props.title}</div>
       {props.hint ? <div class="text-xs text-muted truncate">{props.hint}</div> : null}
     </div>
   );
@@ -157,8 +157,8 @@ export default function ClipperPanel(_props: {}, cx: ViewContext<{}>) {
         <div class="relative flex flex-col gap-2 px-3 py-3 border-b border-border">
           <div class="flex flex-row items-center gap-2">
             <div class="flex flex-col flex-1 min-w-0">
-              <div class="text-base font-semibold">Clipper</div>
-              <div class="text-xs text-muted">
+              <div class="text-base font-semibold w-full">Clipper</div>
+              <div class="text-xs text-muted w-full truncate">
                 {clips.length} clip{clips.length === 1 ? "" : "s"} · markdown files
               </div>
             </div>
@@ -167,10 +167,10 @@ export default function ClipperPanel(_props: {}, cx: ViewContext<{}>) {
           {status.text ? (
             <div class="flex flex-row items-center gap-2">
               <div class={`size-2 rounded-full shrink-0 ${status.kind === "error" ? "bg-danger" : status.kind === "info" ? "bg-accent" : "bg-success"}`} />
-              <div class={`text-xs ${status.kind === "error" ? "text-danger" : "text-muted"}`}>{status.text}</div>
+              <div class="flex-1 min-w-0"><div class={`text-xs ${status.kind === "error" ? "text-danger" : "text-muted"}`}>{status.text}</div></div>
             </div>
           ) : null}
-          <div class="text-xs text-muted">Close hides this panel; reopen with “Clipper: Toggle Panel”. ⌘⇧C clips the selection.</div>
+          <div class="text-xs text-muted w-full">Close hides this panel; reopen with “Clipper: Toggle Panel”. ⌘⇧C clips the selection.</div>
         </div>
       </div>
 
@@ -187,13 +187,13 @@ export default function ClipperPanel(_props: {}, cx: ViewContext<{}>) {
                 </div>
               </div>
             ) : (
-              <div class="text-xs text-muted">No web page in the active tab. Open an article, select text if you like, then clip it.</div>
+              <div class="text-xs text-muted w-full">No web page in the active tab. Open an article, select text if you like, then clip it.</div>
             )}
             <div class="flex flex-row flex-wrap gap-1.5">
               <Btn label={capturing === "selection" ? "Clipping…" : "Clip selection"} primary onClick={() => void beginCapture("selection")} />
               <Btn label={capturing === "page" ? "Clipping…" : "Clip page"} onClick={() => void beginCapture("page")} />
             </div>
-            <div class="text-xs text-muted">
+            <div class="text-xs text-muted w-full">
               Clipping reloads the tab once so the capture script can read the page. Selection clips fall back to the page text when nothing is selected.
             </div>
           </Card>
@@ -204,7 +204,7 @@ export default function ClipperPanel(_props: {}, cx: ViewContext<{}>) {
           <div class="flex flex-col gap-1.5">
             {clips.length === 0 ? (
               <Card>
-                <div class="text-xs text-muted">No clips yet. Clip this page above — it lands here as a markdown file.</div>
+                <div class="text-xs text-muted w-full">No clips yet. Clip this page above — it lands here as a markdown file.</div>
               </Card>
             ) : null}
             {clips.map((clip) => (
@@ -242,8 +242,8 @@ export default function ClipperPanel(_props: {}, cx: ViewContext<{}>) {
         <div class="flex flex-col gap-2">
           <SectionTitle title="Folder" hint="plain markdown, git-friendly" />
           <Card>
-            <div class="text-xs font-mono text-muted truncate">{engine.dir()}</div>
-            <div class="text-xs text-muted">
+            <div class="text-xs font-mono text-muted w-full truncate">{engine.dir()}</div>
+            <div class="text-xs text-muted w-full">
               Each clip is one .md file: YAML frontmatter (title, url, clipped, source), then your selection or the page text. Point this at a notes vault or a git checkout if you like.
             </div>
             <div class="flex flex-row flex-wrap gap-1.5">
@@ -284,11 +284,11 @@ export default function ClipperPanel(_props: {}, cx: ViewContext<{}>) {
             {engine.problems().map((problem) => (
               <div key={problem} class="flex flex-row items-center gap-2">
                 <div class="size-2 rounded-full bg-danger shrink-0" />
-                <div class="text-xs text-danger">{problem}</div>
+                <div class="flex-1 min-w-0"><div class="text-xs text-danger">{problem}</div></div>
               </div>
             ))}
             <Divider />
-            <div class="text-xs text-muted">Commands: “Clipper: Clip Page”, “Clipper: Clip Selection” (⌘⇧C), “Clipper: Toggle Panel”. Plugin Inspector: ⌥⇧⌘P.</div>
+            <div class="text-xs text-muted w-full">Commands: “Clipper: Clip Page”, “Clipper: Clip Selection” (⌘⇧C), “Clipper: Toggle Panel”. Plugin Inspector: ⌥⇧⌘P.</div>
           </Card>
         </div>
       </div>

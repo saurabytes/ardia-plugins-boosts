@@ -53,8 +53,8 @@ function Badge(props: { label: string }) {
 
 function SectionTitle(props: { title: string; hint?: string }) {
   return (
-    <div class="flex flex-row items-baseline gap-2 px-0.5">
-      <div class="text-xs font-semibold text-muted uppercase">{props.title}</div>
+    <div class="flex flex-row items-baseline gap-2 px-0.5 w-full">
+      <div class="text-xs font-semibold text-muted uppercase whitespace-nowrap">{props.title}</div>
       {props.hint ? <div class="text-xs text-muted truncate">{props.hint}</div> : null}
     </div>
   );
@@ -85,8 +85,8 @@ function SwitchRow(props: { label: string; hint?: string; on: boolean; onClick: 
   return (
     <div class="flex flex-row items-center gap-2 py-0.5">
       <div class="flex flex-col flex-1 min-w-0">
-        <div class="text-xs text-foreground">{props.label}</div>
-        {props.hint ? <div class="text-xs text-muted truncate">{props.hint}</div> : null}
+        <div class="text-xs text-foreground w-full">{props.label}</div>
+        {props.hint ? <div class="text-xs text-muted w-full truncate">{props.hint}</div> : null}
       </div>
       <Switch on={props.on} onClick={props.onClick} />
     </div>
@@ -201,8 +201,8 @@ export default function VideoControlsPanel(_props: {}, cx: ViewContext<{}>) {
         <div class="relative flex flex-col gap-2 px-3 py-3 border-b border-border">
           <div class="flex flex-row items-center gap-2">
             <div class="flex flex-col flex-1 min-w-0">
-              <div class="text-base font-semibold">Video Controls</div>
-              <div class="text-xs text-muted">
+              <div class="text-base font-semibold w-full">Video Controls</div>
+              <div class="text-xs text-muted w-full truncate">
                 {video ? `${video.playing ? "Playing" : "Paused"} · ${speedLabel(video.playbackRate)}` : state.host || "no video yet"}
               </div>
             </div>
@@ -211,10 +211,10 @@ export default function VideoControlsPanel(_props: {}, cx: ViewContext<{}>) {
           {status.text ? (
             <div class="flex flex-row items-center gap-2">
               <div class={`size-2 rounded-full shrink-0 ${status.kind === "error" ? "bg-danger" : status.kind === "info" ? "bg-accent" : "bg-success"}`} />
-              <div class={`text-xs ${status.kind === "error" ? "text-danger" : "text-muted"}`}>{status.text}</div>
+              <div class="flex-1 min-w-0"><div class={`text-xs ${status.kind === "error" ? "text-danger" : "text-muted"}`}>{status.text}</div></div>
             </div>
           ) : null}
-          <div class="text-xs text-muted">Close hides this panel; reopen with ⌘⇧V or “Video Controls: Toggle Panel”.</div>
+          <div class="text-xs text-muted w-full">Close hides this panel; reopen with ⌘⇧V or “Video Controls: Toggle Panel”.</div>
         </div>
       </div>
 
@@ -223,10 +223,10 @@ export default function VideoControlsPanel(_props: {}, cx: ViewContext<{}>) {
           <SectionTitle title="Now playing" hint={state.host || undefined} />
           <Card>
             {state.status === "no-tab" ? (
-              <div class="text-xs text-muted">No web page in the active tab. Open a video — YouTube works well — then come back here.</div>
+              <div class="text-xs text-muted w-full">No web page in the active tab. Open a video — YouTube works well — then come back here.</div>
             ) : state.status === "waiting" ? (
               <div class="flex flex-col gap-2">
-                <div class="text-xs text-muted">
+                <div class="text-xs text-muted w-full">
                   The video controller is registered for {state.host}, but page scripts only start on navigation — this already-open tab needs one reload before controls connect.
                 </div>
                 <div class="flex flex-row flex-wrap gap-1.5">
@@ -245,7 +245,7 @@ export default function VideoControlsPanel(_props: {}, cx: ViewContext<{}>) {
               </div>
             ) : state.status === "no-video" || !video ? (
               <div class="flex flex-col gap-2">
-                <div class="text-xs text-muted">Connected to {state.host}, but no video found on this page yet. Start a video, then check again.</div>
+                <div class="text-xs text-muted w-full">Connected to {state.host}, but no video found on this page yet. Start a video, then check again.</div>
                 <div class="flex flex-row flex-wrap gap-1.5">
                   <Btn label="Check again" onClick={() => { engine.requestState(); setTimeout(refresh, 150); }} />
                 </div>
@@ -270,7 +270,7 @@ export default function VideoControlsPanel(_props: {}, cx: ViewContext<{}>) {
                     <div class="h-full bg-accent" style={{ width: `${progressPercent(video.currentTime, video.duration)}%` }} />
                   </div>
                   <div class="flex flex-row items-center">
-                    <div class="text-xs text-muted flex-1">{formatTime(video.currentTime)}</div>
+                    <div class="flex-1 min-w-0"><div class="text-xs text-muted">{formatTime(video.currentTime)}</div></div>
                     <div class="text-xs text-muted">{video.live ? "live" : formatTime(video.duration)}</div>
                   </div>
                 </div>
@@ -283,7 +283,7 @@ export default function VideoControlsPanel(_props: {}, cx: ViewContext<{}>) {
                 </div>
 
                 <div class="flex flex-col gap-1">
-                  <div class="text-xs text-muted">Speed{rememberedHere ? ` · remembered for this site: ${speedLabel(rememberedHere)}` : ""}</div>
+                  <div class="text-xs text-muted w-full">Speed{rememberedHere ? ` · remembered for this site: ${speedLabel(rememberedHere)}` : ""}</div>
                   <Segmented
                     options={SPEED_STEPS.map((step) => ({ value: String(step), label: speedLabel(step) }))}
                     value={speedValue}
@@ -292,7 +292,7 @@ export default function VideoControlsPanel(_props: {}, cx: ViewContext<{}>) {
                 </div>
 
                 <div class="flex flex-row items-center gap-2">
-                  <div class="text-xs text-muted flex-1">Volume {video.muted ? "muted" : `${volumePercent(video.volume)}%`}</div>
+                  <div class="flex-1 min-w-0"><div class="text-xs text-muted">Volume {video.muted ? "muted" : `${volumePercent(video.volume)}%`}</div></div>
                   <Btn label="−" onClick={() => send({ type: "set-volume", volume: clampVolume(video.volume - LIMITS.VOLUME_STEP) })} />
                   <Btn label="+" onClick={() => send({ type: "set-volume", volume: clampVolume(video.volume + LIMITS.VOLUME_STEP) })} />
                 </div>
@@ -325,7 +325,7 @@ export default function VideoControlsPanel(_props: {}, cx: ViewContext<{}>) {
               }}
             />
             {Object.keys(state.remembered).length === 0 ? (
-              <div class="text-xs text-muted">Nothing remembered yet. Pick a speed above and it sticks for that site (1× clears it).</div>
+              <div class="text-xs text-muted w-full">Nothing remembered yet. Pick a speed above and it sticks for that site (1× clears it).</div>
             ) : (
               (Object.entries(state.remembered) as [string, number][]).map(([hostName, rate]) => (
                 <div key={hostName} class="flex flex-row items-center gap-2">
@@ -347,10 +347,10 @@ export default function VideoControlsPanel(_props: {}, cx: ViewContext<{}>) {
         <div class="flex flex-col gap-2">
           <SectionTitle title="Shortcuts" hint="command bar for the rest" />
           <Card>
-            <div class="text-xs text-muted">
+            <div class="text-xs text-muted w-full">
               ⌘⇧V toggles this panel. Play/pause, speed, seek, and mute are command-bar commands (“Video Controls: …”) on purpose — binding them to keys would hijack shortcuts the page itself uses (YouTube's space, arrows, and number keys).
             </div>
-            <div class="text-xs text-muted">Commands: Toggle Panel, Toggle Play/Pause, Speed Up, Speed Down, Seek Back 10s, Seek Forward 10s, Toggle Mute. Plugin Inspector: ⌥⇧⌘P.</div>
+            <div class="text-xs text-muted w-full">Commands: Toggle Panel, Toggle Play/Pause, Speed Up, Speed Down, Seek Back 10s, Seek Forward 10s, Toggle Mute. Plugin Inspector: ⌥⇧⌘P.</div>
           </Card>
         </div>
       </div>

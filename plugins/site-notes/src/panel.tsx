@@ -82,8 +82,8 @@ function SwitchRow(props: { label: string; hint?: string; on: boolean; onClick: 
   return (
     <div class="flex flex-row items-center gap-2 py-0.5">
       <div class="flex flex-col flex-1 min-w-0">
-        <div class="text-xs text-foreground">{props.label}</div>
-        {props.hint ? <div class="text-xs text-muted truncate">{props.hint}</div> : null}
+        <div class="text-xs text-foreground w-full">{props.label}</div>
+        {props.hint ? <div class="text-xs text-muted w-full truncate">{props.hint}</div> : null}
       </div>
       <Switch on={props.on} onClick={props.onClick} />
     </div>
@@ -329,7 +329,7 @@ export default function SiteNotesPanel(_props: {}, cx: ViewContext<{}>) {
           {status.text ? (
             <div class="flex flex-row items-center gap-2">
               <div class={`size-2 rounded-full shrink-0 ${status.kind === "error" ? "bg-danger" : status.kind === "info" ? "bg-accent" : "bg-success"}`} />
-              <div class={`text-xs ${status.kind === "error" ? "text-danger" : "text-muted"}`}>{status.text}</div>
+              <div class="flex-1 min-w-0"><div class={`text-xs ${status.kind === "error" ? "text-danger" : "text-muted"}`}>{status.text}</div></div>
             </div>
           ) : null}
         </div>
@@ -531,7 +531,7 @@ export default function SiteNotesPanel(_props: {}, cx: ViewContext<{}>) {
                   <Favicon url={`https://${note.host}`} size={16} />
                   <div class="flex flex-col flex-1 min-w-0 gap-0.5">
                     <div class="flex flex-row items-center gap-1.5">
-                      <div class="text-sm font-medium truncate">{note.title}</div>
+                      <div class="text-sm font-medium truncate min-w-0">{note.title}</div>
                       {note.pinned ? <Badge label="Pinned" /> : null}
                     </div>
                     <div class="text-xs text-muted truncate">
@@ -614,7 +614,7 @@ export default function SiteNotesPanel(_props: {}, cx: ViewContext<{}>) {
             {engine.problems().map((problem) => (
               <div key={problem} class="flex flex-row items-center gap-2">
                 <div class="size-2 rounded-full bg-danger shrink-0" />
-                <div class="text-xs text-danger">{problem}</div>
+                <div class="flex-1 min-w-0"><div class="text-xs text-danger">{problem}</div></div>
               </div>
             ))}
             <Divider />

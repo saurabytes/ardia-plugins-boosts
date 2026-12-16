@@ -27,6 +27,21 @@ test("slugify normalizes titles into filename-safe slugs", () => {
   assert.ok(!long.endsWith("-"));
 });
 
+test("slugify survives a runtime without String.prototype.normalize", () => {
+  // Ardia's QuickJS VM lacks the URL global; slugify must degrade, not throw,
+  // if normalize is ever missing too.
+  const original = String.prototype.normalize;
+  String.prototype.normalize = () => {
+    throw new Error("normalize is not defined");
+  };
+  try {
+    assert.equal(slugify("Hello, World!"), "hello-world");
+    assert.equal(slugify("Café"), "caf");
+  } finally {
+    String.prototype.normalize = original;
+  }
+});
+
 test("dateStamp formats local YYYY-MM-DD", () => {
   assert.equal(dateStamp(new Date(2026, 11, 16)), "2026-12-16");
   assert.equal(dateStamp(new Date(2027, 0, 5)), "2027-01-05");
