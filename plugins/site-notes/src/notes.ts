@@ -60,12 +60,14 @@ export function normalizeHost(input: string): string {
   let hostname = "";
   let port = "";
   let scheme = "";
-  try {
-    const url = new URL(isWebUrl(raw) ? raw : `https://${raw.replace(/^\/\//, "")}`);
-    hostname = url.hostname.toLowerCase();
-    port = url.port;
-    scheme = url.protocol.replace(/:$/, "").toLowerCase();
-  } catch {
+  // Ardia plugins run in a QuickJS VM with no URL global: parse by hand.
+  const parsed = /^(?:(https?):\/\/)?(?:[^@/]+@)?(\[[^\]]+\]|[a-z0-9.-]+)(?::(\d+))?/i.exec(raw.replace(/^\/\//, ""));
+  const parsedHost = parsed ? parsed[2].toLowerCase() : "";
+  if (parsed && (parsedHost.includes(".") || parsedHost === "localhost" || parsedHost.startsWith("["))) {
+    scheme = (parsed[1] ?? "https").toLowerCase();
+    hostname = parsed[2].toLowerCase();
+    port = parsed[3] ?? "";
+  } else {
     // Bare "host:port/path" or similar that URL rejected: take the first
     // segment and split a trailing :digits port manually.
     const segment = raw.split(/[/?#]/)[0].toLowerCase();

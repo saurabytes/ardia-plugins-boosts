@@ -1,1 +1,43 @@
-{"apiVersion":1,"capabilities":{"browser":true,"chrome":true,"clipboard":true,"fs":true,"process":["open"],"shortcuts":true,"storage":true,"tabs":true},"contributes":{"commands":[{"id":"site-notes.toggle-panel","title":"Site Notes: Toggle Panel"},{"id":"site-notes.quick-add","title":"Site Notes: Quick Add"},{"id":"site-notes.toggle-pin","title":"Site Notes: Toggle Pin"}],"shortcuts":[{"command":"site-notes.toggle-panel","keys":"mod-shift-n"}]},"description":"Per-site notes that resurface when you return: one markdown file per host in a folder you control, with quick-add bullets, pinned notes, and parent-domain inheritance.","id":"site-notes","main":"src/main.ts","manifest":3,"name":"Site Notes","version":"0.1.0"}
+{
+  "apiVersion": 1,
+  "capabilities": {
+    "browser": true,
+    "chrome": true,
+    "clipboard": true,
+    "fs": true,
+    "process": [
+      "open"
+    ],
+    "shortcuts": true,
+    "storage": true,
+    "tabs": true
+  },
+  "contributes": {
+    "commands": [
+      {
+        "id": "site-notes.toggle-panel",
+        "title": "Site Notes: Toggle Panel"
+      },
+      {
+        "id": "site-notes.quick-add",
+        "title": "Site Notes: Quick Add"
+      },
+      {
+        "id": "site-notes.toggle-pin",
+        "title": "Site Notes: Toggle Pin"
+      }
+    ],
+    "shortcuts": [
+      {
+        "command": "site-notes.toggle-panel",
+        "keys": "mod-shift-n"
+      }
+    ]
+  },
+  "description": "Per-site notes that resurface when you return: one markdown file per host in a folder you control, with quick-add bullets, pinned notes, and parent-domain inheritance.",
+  "id": "site-notes",
+  "main": "src/main.ts",
+  "manifest": 3,
+  "name": "Site Notes",
+  "version": "0.1.1"
+}

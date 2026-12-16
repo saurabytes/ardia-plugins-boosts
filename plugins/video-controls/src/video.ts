@@ -136,12 +136,12 @@ export function seekTarget(currentTime: number, deltaSeconds: number, duration: 
 
 // ---------- hosts & urls ----------
 
+// Ardia plugins run in a QuickJS VM with no URL global: parse by hand.
 export function hostOf(url: string): string {
-  try {
-    return new URL(url).hostname.toLowerCase();
-  } catch {
-    return "";
-  }
+  const match = /^(?:https?:\/\/)?(?:[^@/]+@)?([a-z0-9.-]+)/i.exec(url.trim());
+  if (!match) return "";
+  const host = match[1].toLowerCase();
+  return host === "localhost" || host.includes(".") ? host : "";
 }
 
 export function isWebUrl(url: string): boolean {

@@ -1,1 +1,55 @@
-{"apiVersion":1,"capabilities":{"browser":true,"chrome":true,"scripts":true,"shortcuts":true,"storage":true,"tabs":true},"contributes":{"commands":[{"id":"video-controls.toggle-panel","title":"Video Controls: Toggle Panel"},{"id":"video-controls.toggle-play","title":"Video Controls: Toggle Play/Pause"},{"id":"video-controls.speed-up","title":"Video Controls: Speed Up"},{"id":"video-controls.speed-down","title":"Video Controls: Speed Down"},{"id":"video-controls.seek-back","title":"Video Controls: Seek Back 10s"},{"id":"video-controls.seek-forward","title":"Video Controls: Seek Forward 10s"},{"id":"video-controls.toggle-mute","title":"Video Controls: Toggle Mute"}],"shortcuts":[{"command":"video-controls.toggle-panel","keys":"mod-shift-v"}]},"description":"Control HTML5 video on the current page: play/pause, seek, speed (remembered per site), volume, loop, and picture-in-picture from a dock panel.","id":"video-controls","main":"src/main.ts","manifest":3,"name":"Video Controls","version":"0.1.0"}
+{
+  "apiVersion": 1,
+  "capabilities": {
+    "browser": true,
+    "chrome": true,
+    "scripts": true,
+    "shortcuts": true,
+    "storage": true,
+    "tabs": true
+  },
+  "contributes": {
+    "commands": [
+      {
+        "id": "video-controls.toggle-panel",
+        "title": "Video Controls: Toggle Panel"
+      },
+      {
+        "id": "video-controls.toggle-play",
+        "title": "Video Controls: Toggle Play/Pause"
+      },
+      {
+        "id": "video-controls.speed-up",
+        "title": "Video Controls: Speed Up"
+      },
+      {
+        "id": "video-controls.speed-down",
+        "title": "Video Controls: Speed Down"
+      },
+      {
+        "id": "video-controls.seek-back",
+        "title": "Video Controls: Seek Back 10s"
+      },
+      {
+        "id": "video-controls.seek-forward",
+        "title": "Video Controls: Seek Forward 10s"
+      },
+      {
+        "id": "video-controls.toggle-mute",
+        "title": "Video Controls: Toggle Mute"
+      }
+    ],
+    "shortcuts": [
+      {
+        "command": "video-controls.toggle-panel",
+        "keys": "mod-shift-v"
+      }
+    ]
+  },
+  "description": "Control HTML5 video on the current page: play/pause, seek, speed (remembered per site), volume, loop, and picture-in-picture from a dock panel.",
+  "id": "video-controls",
+  "main": "src/main.ts",
+  "manifest": 3,
+  "name": "Video Controls",
+  "version": "0.1.1"
+}

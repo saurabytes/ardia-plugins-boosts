@@ -52,12 +52,12 @@ export function isWebUrl(url: string): boolean {
   return /^https?:\/\//i.test(url);
 }
 
+// Ardia plugins run in a QuickJS VM with no URL global: parse by hand.
 export function hostOf(url: string): string {
-  try {
-    return new URL(url).hostname.toLowerCase();
-  } catch {
-    return "";
-  }
+  const match = /^(?:https?:\/\/)?(?:[^@/]+@)?([a-z0-9.-]+)/i.exec(url.trim());
+  if (!match) return "";
+  const host = match[1].toLowerCase();
+  return host === "localhost" || host.includes(".") ? host : "";
 }
 
 // Exact-host match pattern for the tab being read: extraction only needs

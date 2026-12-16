@@ -1,1 +1,44 @@
-{"apiVersion":1,"capabilities":{"browser":true,"chrome":true,"clipboard":true,"fs":true,"process":["open"],"scripts":true,"shortcuts":true,"storage":true,"tabs":true},"contributes":{"commands":[{"id":"clipper.clip-page","title":"Clipper: Clip Page"},{"id":"clipper.clip-selection","title":"Clipper: Clip Selection"},{"id":"clipper.toggle-panel","title":"Clipper: Toggle Panel"}],"shortcuts":[{"command":"clipper.clip-selection","keys":"mod-shift-c"}]},"description":"Save web research as markdown files: clip a selection or the readable text of a page into a folder of plain .md files with YAML frontmatter.","id":"clipper","main":"src/main.ts","manifest":3,"name":"Clipper","version":"0.1.0"}
+{
+  "apiVersion": 1,
+  "capabilities": {
+    "browser": true,
+    "chrome": true,
+    "clipboard": true,
+    "fs": true,
+    "process": [
+      "open"
+    ],
+    "scripts": true,
+    "shortcuts": true,
+    "storage": true,
+    "tabs": true
+  },
+  "contributes": {
+    "commands": [
+      {
+        "id": "clipper.clip-page",
+        "title": "Clipper: Clip Page"
+      },
+      {
+        "id": "clipper.clip-selection",
+        "title": "Clipper: Clip Selection"
+      },
+      {
+        "id": "clipper.toggle-panel",
+        "title": "Clipper: Toggle Panel"
+      }
+    ],
+    "shortcuts": [
+      {
+        "command": "clipper.clip-selection",
+        "keys": "mod-shift-c"
+      }
+    ]
+  },
+  "description": "Save web research as markdown files: clip a selection or the readable text of a page into a folder of plain .md files with YAML frontmatter.",
+  "id": "clipper",
+  "main": "src/main.ts",
+  "manifest": 3,
+  "name": "Clipper",
+  "version": "0.1.1"
+}

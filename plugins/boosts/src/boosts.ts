@@ -193,22 +193,31 @@ export function matchPattern(pattern: string, url: string): boolean {
 
 // Ardia tab URLs are not guaranteed to carry a scheme, so URL parsing
 // normalizes scheme-less host/path strings before giving up.
-export function parseWebUrl(url: string): URL | null {
+export interface ParsedWebUrl {
+  protocol: string;
+  hostname: string;
+  pathname: string;
+  search: string;
+  port: string;
+}
+
+// Ardia plugins run in a QuickJS VM with no URL global, so web URLs are
+// parsed by hand. Accepts full http(s) URLs and scheme-less host forms
+// ("app.example.com/accounts") that Ardia sometimes reports for tabs.
+export function parseWebUrl(url: string): ParsedWebUrl | null {
   const trimmed = url.trim();
   if (!trimmed) return null;
-  try {
-    const parsed = new URL(trimmed);
-    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed : null;
-  } catch {
-    if (/^[a-z0-9.-]+\.[a-z]{2,}([/?#:]|$)/i.test(trimmed)) {
-      try {
-        return new URL(`https://${trimmed}`);
-      } catch {
-        return null;
-      }
-    }
-    return null;
-  }
+  const match = /^(?:(https?):\/\/)?(?:[^@/]+@)?([a-z0-9.-]+)(?::(\d+))?(\/[^?#]*)?(\?[^#]*)?(?:#.*)?$/i.exec(trimmed);
+  if (!match) return null;
+  const hostname = match[2].toLowerCase();
+  if (hostname !== "localhost" && !hostname.includes(".")) return null;
+  return {
+    protocol: `${(match[1] ?? "https").toLowerCase()}:`,
+    hostname,
+    pathname: match[4] ?? "/",
+    search: match[5] ?? "",
+    port: match[3] ?? "",
+  };
 }
 
 export function hostOf(url: string): string {

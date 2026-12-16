@@ -15,6 +15,7 @@ import {
   luminance,
   makeBoostId,
   matchPattern,
+  parseWebUrl,
   parseDeclarationLines,
   patternForHost,
   readableTextOn,
@@ -278,4 +279,19 @@ test("parseDeclarationLines keeps plain declarations, drops junk", () => {
     "",
   ].join("\n");
   assert.deepEqual(parseDeclarationLines(css), ["color: rgb(20, 24, 29);", "font-size: 14px;", "margin-top: 8px;"]);
+});
+
+test("parseWebUrl parses without the URL global (QuickJS has none)", () => {
+  assert.deepEqual(parseWebUrl("https://app.monarch.com/accounts?chartType=performance&timeframe=month"), {
+    protocol: "https:",
+    hostname: "app.monarch.com",
+    pathname: "/accounts",
+    search: "?chartType=performance&timeframe=month",
+    port: "",
+  });
+  assert.equal(parseWebUrl("app.monarch.com/accounts")?.hostname, "app.monarch.com");
+  assert.equal(parseWebUrl("http://localhost:3000/dev")?.port, "3000");
+  assert.equal(parseWebUrl("ardia://newtab"), null);
+  assert.equal(parseWebUrl("not a url"), null);
+  assert.equal(matchPattern("*://*.monarch.com/*", "https://app.monarch.com/accounts?x=1"), true);
 });
