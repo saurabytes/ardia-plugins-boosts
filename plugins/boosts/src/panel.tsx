@@ -220,7 +220,6 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
     () => engine.settings().popGeom ?? { x: 12, y: 12, w: 384, h: 600 },
   );
   const dragRef = cx.useRef<{ mode: "move" | "resize"; sx: number; sy: number; x0: number; y0: number; w0: number; h0: number } | null>(null);
-  const [dragging, setDragging] = cx.useState<boolean>(false);
   const wired = cx.useRef<boolean>(false);
   const wiringGen = cx.useRef<number>(0);
   const lastTick = cx.useRef<number>(0);
@@ -261,6 +260,8 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
     setBoosts(list);
     const currentTab = detectTab();
     setTab(currentTab);
+    const pending = engine.pendingPick();
+    setPicking(pending ? pending.mode : null);
     if (!keepSelection || !list.some((boost) => boost.id === selectedRef.current)) {
       const primary = currentTab && isWebUrl(currentTab.url) ? primaryBoostForUrl(list, currentTab.url) : null;
       selectBoost(primary ?? list[0] ?? null);
@@ -422,7 +423,6 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
   const dragStart = (mode: "move" | "resize") => (payload: { x: number; y: number }) => {
     if (!popped) return;
     dragRef.current = { mode, sx: payload.x, sy: payload.y, x0: geom.x, y0: geom.y, w0: geom.w, h0: geom.h };
-    setDragging(true);
   };
   const dragMove = (payload: { x: number; y: number }) => {
     const drag = dragRef.current;
@@ -442,7 +442,6 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
   const dragEnd = () => {
     if (!dragRef.current) return;
     dragRef.current = null;
-    setDragging(false);
     void engine.setPopGeom(geom);
   };
 
