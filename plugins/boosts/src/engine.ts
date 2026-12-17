@@ -517,7 +517,13 @@ export function createEngine(host: Host) {
   }
 
   async function setPopGeom(popGeom: { x: number; y: number; w: number; h: number }): Promise<void> {
-    settings = { ...settings, popGeom };
+    const clean = {
+      x: Math.min(2400, Math.max(0, Math.round(Number.isFinite(popGeom.x) ? popGeom.x : 12))),
+      y: Math.min(1400, Math.max(0, Math.round(Number.isFinite(popGeom.y) ? popGeom.y : 12))),
+      w: Math.min(720, Math.max(300, Math.round(Number.isFinite(popGeom.w) ? popGeom.w : 384))),
+      h: Math.min(1000, Math.max(320, Math.round(Number.isFinite(popGeom.h) ? popGeom.h : 600))),
+    };
+    settings = { ...settings, popGeom: clean };
     await host.storageSet(SETTINGS_KEY, settings);
   }
 

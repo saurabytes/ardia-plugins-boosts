@@ -216,10 +216,38 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
   const [listOpen, setListOpen] = cx.useState<boolean>(false);
   const [editorOpen, setEditorOpen] = cx.useState<boolean>(false);
   const [openSection, setOpenSection] = cx.useState<"color" | "type" | "zap" | "rules" | "css" | "js" | "none">("color");
-  const [geom, setGeom] = cx.useState<{ x: number; y: number; w: number; h: number }>(
-    () => engine.settings().popGeom ?? { x: 12, y: 12, w: 384, h: 600 },
-  );
+  const DEFAULT_GEOM = { x: 12, y: 12, w: 384, h: 600 };
+  const initGeom = (): { x: number; y: number; w: number; h: number } => {
+    const saved = engine.settings().popGeom;
+    if (
+      !saved ||
+      !Number.isFinite(saved.x) ||
+      !Number.isFinite(saved.y) ||
+      !Number.isFinite(saved.w) ||
+      !Number.isFinite(saved.h) ||
+      saved.x < 0 ||
+      saved.y < 0 ||
+      saved.x > 1200 ||
+      saved.y > 700
+    ) {
+      if (saved) void engine.setPopGeom(DEFAULT_GEOM);
+      return { ...DEFAULT_GEOM };
+    }
+    return {
+      x: Math.round(saved.x),
+      y: Math.round(saved.y),
+      w: Math.min(720, Math.max(300, Math.round(saved.w))),
+      h: Math.min(1000, Math.max(320, Math.round(saved.h))),
+    };
+  };
+  const [geom, setGeomState] = cx.useState<{ x: number; y: number; w: number; h: number }>(initGeom);
+  const geomRef = cx.useRef<{ x: number; y: number; w: number; h: number }>(geom);
+  const setGeom = (next: { x: number; y: number; w: number; h: number }) => {
+    geomRef.current = next;
+    setGeomState(next);
+  };
   const dragRef = cx.useRef<{ mode: "move" | "resize"; sx: number; sy: number; x0: number; y0: number; w0: number; h0: number } | null>(null);
+  const [dragging, setDragging] = cx.useState<boolean>(false);
   const wired = cx.useRef<boolean>(false);
   const wiringGen = cx.useRef<number>(0);
   const lastTick = cx.useRef<number>(0);
@@ -422,27 +450,38 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
 
   const dragStart = (mode: "move" | "resize") => (payload: { x: number; y: number }) => {
     if (!popped) return;
-    dragRef.current = { mode, sx: payload.x, sy: payload.y, x0: geom.x, y0: geom.y, w0: geom.w, h0: geom.h };
+    if (typeof payload?.x !== "number" || typeof payload?.y !== "number") return;
+    const g = geomRef.current;
+    dragRef.current = { mode, sx: payload.x, sy: payload.y, x0: g.x, y0: g.y, w0: g.w, h0: g.h };
+    setDragging(true);
   };
   const dragMove = (payload: { x: number; y: number }) => {
     const drag = dragRef.current;
     if (!drag) return;
+    if (typeof payload?.x !== "number" || typeof payload?.y !== "number") return;
     const dx = payload.x - drag.sx;
     const dy = payload.y - drag.sy;
-    if (drag.mode === "move") {
-      setGeom({ ...geom, x: Math.max(0, drag.x0 + dx), y: Math.max(0, drag.y0 + dy) });
-    } else {
-      setGeom({
-        ...geom,
-        w: Math.min(720, Math.max(300, drag.w0 + dx)),
-        h: Math.min(1000, Math.max(320, drag.h0 + dy)),
-      });
-    }
+    const cur = geomRef.current;
+    const next =
+      drag.mode === "move"
+        ? {
+            ...cur,
+            x: Math.min(2400, Math.max(0, Math.round(drag.x0 + dx))),
+            y: Math.min(1400, Math.max(0, Math.round(drag.y0 + dy))),
+          }
+        : {
+            ...cur,
+            w: Math.min(720, Math.max(300, Math.round(drag.w0 + dx))),
+            h: Math.min(1000, Math.max(320, Math.round(drag.h0 + dy))),
+          };
+    if (next.x === cur.x && next.y === cur.y && next.w === cur.w && next.h === cur.h) return;
+    setGeom(next);
   };
   const dragEnd = () => {
-    if (!dragRef.current) return;
+    if (!dragRef.current && !dragging) return;
     dragRef.current = null;
-    void engine.setPopGeom(geom);
+    setDragging(false);
+    void engine.setPopGeom(geomRef.current);
   };
 
   const header = (
@@ -450,8 +489,11 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
       <LiquidGlass radius={0} />
       <div class="relative flex flex-col gap-1 px-3 py-1.5 border-b border-border">
         <div class="flex flex-row items-center gap-1.5">
-          <div class="flex-1 min-w-0" onMouseDown={dragStart("move")}>
-            <div class={`truncate text-sm font-semibold ${popped ? "cursor-move" : ""}`}>Boosts</div>
+          <div
+            class={`flex-1 min-w-0 ${popped ? (dragging ? "cursor-grabbing" : "cursor-grab") : ""}`}
+            onMouseDown={dragStart("move")}
+          >
+            <div class="truncate text-sm font-semibold">Boosts</div>
             <div class="text-xs text-muted truncate">
               {`${tabHost ? `for ${tabHost}` : "site styles"} · ${onCount} on`}
             </div>
@@ -1217,23 +1259,27 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
     ) : null;
 
   if (popped) {
+    const box = `left-[${Math.round(geom.x)}px] top-[${Math.round(geom.y)}px] w-[${Math.round(geom.w)}px] h-[${Math.round(geom.h)}px]`;
     return (
       <div
-        class={dragging ? "absolute inset-0" : `absolute left-[${geom.x}px] top-[${geom.y}px] w-[${geom.w}px] h-[${geom.h}px]`}
+        class={dragging ? "absolute inset-0 bg-black/1" : `absolute ${box}`}
         onMouseMove={dragMove}
         onMouseUp={dragEnd}
+        onKeyDown={(payload) => {
+          if (dragging && payload.key === "escape") dragEnd();
+        }}
       >
         <div
-          class={`absolute flex flex-col ${dragging ? `left-[${geom.x}px] top-[${geom.y}px] w-[${geom.w}px] h-[${geom.h}px]` : "inset-0"} rounded-2xl border border-border bg-surface shadow-lg overflow-hidden`}
+          class={`absolute flex flex-col ${dragging ? box : "inset-0"} rounded-2xl border border-border bg-surface shadow-lg overflow-hidden`}
         >
           {header}
           {body}
           {modal}
           <div
-            class="absolute bottom-0 right-0 size-5 cursor-nwse-resize flex flex-row items-end justify-end"
+            class={`absolute bottom-0 right-0 size-6 ${dragging ? "cursor-grabbing" : "cursor-grab"} flex flex-row items-end justify-end bg-surface border-t border-l border-accent rounded-tl-lg`}
             onMouseDown={dragStart("resize")}
           >
-            <div class="text-xs text-muted px-1">◢</div>
+            <div class="text-xs text-accent pr-0.5">◢</div>
           </div>
         </div>
       </div>
