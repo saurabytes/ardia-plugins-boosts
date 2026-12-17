@@ -204,6 +204,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
     () => engine.settings().popGeom ?? { x: 12, y: 12, w: 384, h: 600 },
   );
   const dragRef = cx.useRef<{ mode: "move" | "resize"; sx: number; sy: number; x0: number; y0: number; w0: number; h0: number } | null>(null);
+  const [dragging, setDragging] = cx.useState<boolean>(false);
   const wired = cx.useRef<boolean>(false);
   const wiringGen = cx.useRef<number>(0);
   const lastTick = cx.useRef<number>(0);
@@ -400,6 +401,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
   const dragStart = (mode: "move" | "resize") => (payload: { x: number; y: number }) => {
     if (!popped) return;
     dragRef.current = { mode, sx: payload.x, sy: payload.y, x0: geom.x, y0: geom.y, w0: geom.w, h0: geom.h };
+    setDragging(true);
   };
   const dragMove = (payload: { x: number; y: number }) => {
     const drag = dragRef.current;
@@ -419,6 +421,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
   const dragEnd = () => {
     if (!dragRef.current) return;
     dragRef.current = null;
+    setDragging(false);
     void engine.setPopGeom(geom);
   };
 
@@ -429,7 +432,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
         <div class="flex flex-row items-center gap-2">
           <div class="flex-1 min-w-0" onMouseDown={dragStart("move")}>
             <div class={`truncate text-sm font-semibold ${popped ? "cursor-move" : ""}`}>
-              Boosts · {onCount} on · {boosts.length} boosts
+              {`Boosts · ${onCount} on · ${boosts.length} boosts`}
             </div>
           </div>
           {popped ? (
@@ -496,12 +499,12 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
           ) : (
             <div class="flex flex-col gap-1 w-full">
               <div class="text-xs text-muted w-full">No web page in the active tab. Open a site, then boost it from here.</div>
-              <div class="text-xs text-muted truncate">Tab check — {diag}</div>
+              <div class="text-xs text-muted truncate">{`Tab check — ${diag}`}</div>
             </div>
           )}
           {siteBoosts.length === 0 && tab && isWebUrl(tab.url) ? (
             <div class="flex flex-col gap-2 w-full">
-              <div class="text-xs text-muted truncate">No boost matches this page yet · {tab.url}</div>
+              <div class="text-xs text-muted truncate">{`No boost matches this page yet · ${tab.url}`}</div>
               <Btn
               label="Boost this site"
               primary
@@ -572,7 +575,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                 }}
               />
               {selected.matches.length > 1 ? (
-                <div class="text-xs text-muted w-full">+{selected.matches.length - 1} more patterns in boost.json</div>
+                <div class="text-xs text-muted w-full">{`+${selected.matches.length - 1} more patterns in boost.json`}</div>
               ) : null}
               <SwitchRow
                 label="Include subdomains"
@@ -898,7 +901,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
             <div class="flex flex-col gap-2 w-full">
               <SubHeader title="Custom CSS" hint="styles.css · applies live" />
               <div class="text-xs text-muted w-full">
-                {selected.css.length} chars · edit in your editor, or paste here · var(--boost-tint) and --arc-palette-* are available
+                {`${selected.css.length} chars · edit in your editor, or paste here · var(--boost-tint) and --arc-palette-* are available`}
               </div>
               <div class="flex flex-row flex-wrap gap-1.5">
                 <Btn
@@ -948,7 +951,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
 
             <div class="flex flex-col gap-2 w-full">
               <SubHeader title="Custom JavaScript" hint="script.js · runs after reload" />
-              <div class="text-xs text-muted w-full">{selected.js.length} chars · boost.send/on bridge in ISOLATED world</div>
+              <div class="text-xs text-muted w-full">{`${selected.js.length} chars · boost.send/on bridge in ISOLATED world`}</div>
               <div class="flex flex-row flex-wrap gap-1.5">
                 <Btn
                   label="Edit file"
@@ -1162,11 +1165,13 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
   if (popped) {
     return (
       <div
-        class={`absolute flex flex-col left-[${geom.x}px] top-[${geom.y}px] w-[${geom.w}px] h-[${geom.h}px]`}
+        class={dragging ? "absolute inset-0" : `absolute left-[${geom.x}px] top-[${geom.y}px] w-[${geom.w}px] h-[${geom.h}px]`}
         onMouseMove={dragMove}
         onMouseUp={dragEnd}
       >
-        <div class="relative flex flex-col h-full rounded-2xl border border-border bg-surface shadow-lg overflow-hidden">
+        <div
+          class={`absolute flex flex-col ${dragging ? `left-[${geom.x}px] top-[${geom.y}px] w-[${geom.w}px] h-[${geom.h}px]` : "inset-0"} rounded-2xl border border-border bg-surface shadow-lg overflow-hidden`}
+        >
           {header}
           {body}
           {modal}

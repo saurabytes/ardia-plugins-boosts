@@ -227,7 +227,7 @@ export default function GitHubCompanionPanel(_props: {}, cx: ViewContext<{}>) {
             {snap.tokenPresent ? (
               <div class="flex flex-row items-center gap-2">
                 <div class="size-2 rounded-full bg-success shrink-0" />
-                <div class="flex-1 min-w-0"><div class="text-xs">Token saved{snap.login ? ` · ${snap.login}` : ""}. Paste a new one to replace it.</div></div>
+                <div class="flex-1 min-w-0"><div class="text-xs">{`Token saved${snap.login ? ` · ${snap.login}` : ""}. Paste a new one to replace it.`}</div></div>
                 <Btn
                   label="Remove"
                   danger

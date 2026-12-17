@@ -40,5 +40,5 @@
   "main": "src/main.ts",
   "manifest": 3,
   "name": "Clipper",
-  "version": "0.1.2"
+  "version": "0.1.3"
 }
