@@ -2,7 +2,7 @@
 // manifest-3 host modules.
 
 import { get, set } from "ardia/storage";
-import { list as listScripts, registerScript, registerStyle, unregisterScript, unregisterStyle } from "ardia/scripts";
+import { list as listScripts, registerScript, registerStyle, unregisterScript, unregisterStyle, updateStyle } from "ardia/scripts";
 import { applyForSite } from "ardia/theme";
 import { active, list as listTabsHost } from "ardia/tabs";
 import { call } from "ardia/browser";
@@ -53,6 +53,7 @@ export const realHost: Host = {
     await spawn("open", [path], {});
   },
   registerStyle: (style) => registerStyle(style),
+  updateStyle: (id, css) => updateStyle(id, css),
   unregisterStyle: (id) => unregisterStyle(id),
   registerScript: (script) => registerScript(script),
   unregisterScript: (id) => unregisterScript(id),

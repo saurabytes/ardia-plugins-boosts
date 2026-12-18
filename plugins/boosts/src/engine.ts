@@ -66,6 +66,7 @@ export interface Host {
   unwatch(id: number): void;
   openPath(path: string): Promise<void>;
   registerStyle(style: StyleRegistration): string;
+  updateStyle?(id: string, css: string): void;
   unregisterStyle(id: string): boolean;
   registerScript(script: ScriptRegistration): string;
   unregisterScript(id: string): boolean;
@@ -84,7 +85,15 @@ export interface Host {
 export interface Settings {
   dir?: string;
   allOff?: boolean;
+  watchMode?: boolean;
   popGeom?: { x: number; y: number; w: number; h: number };
+}
+
+export interface LiveUpdate {
+  boostId: string;
+  boostName: string;
+  kind: "css" | "js" | "both";
+  at: number;
 }
 
 export interface ImportResult {
@@ -113,6 +122,10 @@ export function createEngine(host: Host) {
   let dir = "";
   let problems: string[] = [];
   let watchId: number | null = null;
+  const subWatches = new Map<string, number>();
+  let watchedBoostId: string | null = null;
+  let lastUpdate: LiveUpdate | null = null;
+  const MAX_SUB_WATCHES = 24;
   let panelHandle: number | null = null;
   let panelOpens = 0;
 
@@ -204,9 +217,13 @@ export function createEngine(host: Host) {
     return openPanel();
   }
   let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingWatchBoostId: string | null = null;
   let writing = false;
   const diskSnapshot = new Map<string, { json: string; css: string; js: string }>();
   const appliedSignatures = new Map<string, string>();
+  const registeredStyleMatches = new Map<string, string>();
+  const appliedCss = new Map<string, string>();
+  const appliedJs = new Map<string, string>();
 
   function defaultDir(): string {
     const paths = host.paths();
@@ -280,32 +297,52 @@ export function createEngine(host: Host) {
     });
   }
 
-  function applyBoost(boost: Boost): string[] {
+  function applyBoost(boost: Boost, source: "internal" | "external" = "internal"): string[] {
     const errors: string[] = [];
     const signature = signatureFor(boost);
     if (appliedSignatures.get(boost.id) === signature) return errors;
     const active = boost.enabled && !settings.allOff;
+    const nextCss = active ? generateCss(boost) : "";
+    const nextJs = active ? generateJs(boost) : "";
+    const prevCss = appliedCss.get(boost.id) ?? "";
+    const prevJs = appliedJs.get(boost.id) ?? "";
+    const matchesKey = JSON.stringify(boost.matches);
     try {
       if (active) {
-        const css = generateCss(boost);
-        if (css) {
-          host.registerStyle({
-            id: styleId(boost.id),
-            matches: boost.matches,
-            excludeMatches: [],
-            css,
-            allFrames: false,
-          });
+        if (nextCss) {
+          const id = styleId(boost.id);
+          if (host.updateStyle && registeredStyleMatches.get(boost.id) === matchesKey) {
+            try {
+              host.updateStyle(id, nextCss);
+            } catch {
+              host.registerStyle({
+                id,
+                matches: boost.matches,
+                excludeMatches: [],
+                css: nextCss,
+                allFrames: false,
+              });
+            }
+          } else {
+            host.registerStyle({
+              id,
+              matches: boost.matches,
+              excludeMatches: [],
+              css: nextCss,
+              allFrames: false,
+            });
+            registeredStyleMatches.set(boost.id, matchesKey);
+          }
         } else {
           host.unregisterStyle(styleId(boost.id));
+          registeredStyleMatches.delete(boost.id);
         }
-        const code = generateJs(boost);
-        if (code) {
+        if (nextJs) {
           host.registerScript({
             id: scriptId(boost.id),
             matches: boost.matches,
             excludeMatches: [],
-            code,
+            code: nextJs,
             runAt: boost.runAt,
             world: boost.world,
             allFrames: false,
@@ -315,6 +352,7 @@ export function createEngine(host: Host) {
         }
       } else {
         host.unregisterStyle(styleId(boost.id));
+        registeredStyleMatches.delete(boost.id);
         host.unregisterScript(scriptId(boost.id));
       }
     } catch (error) {
@@ -329,17 +367,33 @@ export function createEngine(host: Host) {
         break;
       }
     }
-    if (errors.length === 0) appliedSignatures.set(boost.id, signature);
+    if (errors.length === 0) {
+      appliedSignatures.set(boost.id, signature);
+      appliedCss.set(boost.id, nextCss);
+      appliedJs.set(boost.id, nextJs);
+      if (source === "external") {
+        const cssChanged = prevCss !== nextCss;
+        const jsChanged = prevJs !== nextJs;
+        if (cssChanged || jsChanged) {
+          lastUpdate = {
+            boostId: boost.id,
+            boostName: boost.name,
+            kind: cssChanged && jsChanged ? "both" : jsChanged ? "js" : "css",
+            at: Date.now(),
+          };
+        }
+      }
+    }
     return errors;
   }
 
-  function applyAll(): string[] {
+  function applyAll(source: "internal" | "external" = "internal"): string[] {
     const errors: string[] = [];
     const live = new Set<string>();
     for (const boost of boosts) {
       live.add(styleId(boost.id));
       live.add(scriptId(boost.id));
-      errors.push(...applyBoost(boost));
+      errors.push(...applyBoost(boost, source));
     }
     try {
       const registrations = host.listRegistrations();
@@ -375,13 +429,79 @@ export function createEngine(host: Host) {
     diskSnapshot.set(boost.id, { json, css: boost.css, js: boost.js });
   }
 
-  function scheduleReload(): void {
-    if (writing) return;
+  function isWatchMode(): boolean {
+    return settings.watchMode !== false;
+  }
+
+  function stopSubWatches(): void {
+    for (const handle of subWatches.values()) {
+      try {
+        host.unwatch(handle);
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+    subWatches.clear();
+  }
+
+  async function syncSubWatches(): Promise<void> {
+    if (!isWatchMode()) {
+      stopSubWatches();
+      return;
+    }
+    const currentDir = dir;
+    const ordered: string[] = [];
+    if (watchedBoostId && boosts.some((b) => b.id === watchedBoostId)) {
+      ordered.push(watchedBoostId);
+    }
+    for (const boost of boosts) {
+      if (boost.enabled && !ordered.includes(boost.id)) ordered.push(boost.id);
+    }
+    for (const boost of boosts) {
+      if (!ordered.includes(boost.id)) ordered.push(boost.id);
+    }
+    const wanted = new Set(ordered.slice(0, MAX_SUB_WATCHES));
+    for (const [id, handle] of [...subWatches.entries()]) {
+      if (!wanted.has(id)) {
+        subWatches.delete(id);
+        try {
+          host.unwatch(handle);
+        } catch {
+          // Ignore stale handles.
+        }
+      }
+    }
+    for (const id of wanted) {
+      if (subWatches.has(id)) continue;
+      try {
+        const handle = await host.watch(boostDir(id), () => scheduleReload(id));
+        if (dir !== currentDir || !isWatchMode() || subWatches.has(id)) {
+          try {
+            host.unwatch(handle);
+          } catch {
+            // Ignore cleanup errors.
+          }
+          continue;
+        }
+        subWatches.set(id, handle);
+      } catch {
+        // Subfolder may not exist yet or watch limit reached; root watch/poll still covers it.
+      }
+    }
+  }
+
+  function scheduleReload(hintBoostId?: string): void {
+    if (writing || !isWatchMode()) return;
+    if (hintBoostId && pendingWatchBoostId === null) pendingWatchBoostId = hintBoostId;
+    else if (!hintBoostId || pendingWatchBoostId !== hintBoostId) pendingWatchBoostId = "";
     if (reloadTimer) clearTimeout(reloadTimer);
     reloadTimer = setTimeout(() => {
+      const target = pendingWatchBoostId;
+      pendingWatchBoostId = null;
       reloadTimer = null;
-      void refresh();
-    }, 300);
+      if (target) void syncBoostFiles(target);
+      else void refresh();
+    }, 100);
   }
 
   async function startWatching(): Promise<void> {
@@ -389,11 +509,64 @@ export function createEngine(host: Host) {
       host.unwatch(watchId);
       watchId = null;
     }
+    stopSubWatches();
+    if (!isWatchMode()) return;
     try {
       watchId = await host.watch(dir, () => scheduleReload());
     } catch {
       watchId = null;
     }
+    await syncSubWatches();
+  }
+
+  async function syncBoostFiles(
+    boostId: string,
+  ): Promise<{ boost: Boost; changed: boolean; cssChanged: boolean; jsChanged: boolean } | null> {
+    const existing = get(boostId);
+    if (!existing) {
+      await refresh();
+      const found = get(boostId);
+      return found ? { boost: found, changed: true, cssChanged: true, jsChanged: false } : null;
+    }
+    const folder = boostDir(boostId);
+    const [jsonText, css, js] = await Promise.all([
+      readOptional(`${folder}/boost.json`),
+      readOptional(`${folder}/styles.css`),
+      readOptional(`${folder}/script.js`),
+    ]);
+    if (!jsonText) {
+      await refresh();
+      return null;
+    }
+    const previous = diskSnapshot.get(boostId);
+    if (previous && previous.json === jsonText && previous.css === css && previous.js === js) {
+      return { boost: existing, changed: false, cssChanged: false, jsChanged: false };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(jsonText);
+    } catch {
+      return { boost: existing, changed: false, cssChanged: false, jsChanged: false };
+    }
+    const updated = sanitizeBoost(parsed, css, js, boostId);
+    if (!updated) return { boost: existing, changed: false, cssChanged: false, jsChanged: false };
+    const prevCss = appliedCss.get(boostId) ?? "";
+    const prevJs = appliedJs.get(boostId) ?? "";
+    diskSnapshot.set(boostId, { json: jsonText, css, js });
+    const index = boosts.findIndex((entry) => entry.id === boostId);
+    if (index >= 0) boosts[index] = updated;
+    else boosts.push(updated);
+    boosts.sort((a, b) => a.name.localeCompare(b.name));
+    applyBoost(updated, "external");
+    const active = updated.enabled && !settings.allOff;
+    const nextCss = active ? generateCss(updated) : "";
+    const nextJs = active ? generateJs(updated) : "";
+    return {
+      boost: updated,
+      changed: true,
+      cssChanged: prevCss !== nextCss,
+      jsChanged: prevJs !== nextJs,
+    };
   }
 
   async function init(): Promise<{ boosts: Boost[]; problems: string[] }> {
@@ -418,7 +591,8 @@ export function createEngine(host: Host) {
 
   async function refresh(): Promise<Boost[]> {
     await loadAll();
-    applyAll();
+    applyAll("external");
+    await syncSubWatches();
     return list();
   }
 
@@ -444,12 +618,14 @@ export function createEngine(host: Host) {
     else boosts.push(clean);
     boosts.sort((a, b) => a.name.localeCompare(b.name));
     const errors = applyBoost(clean);
+    void syncSubWatches();
     return { boost: clean, errors };
   }
 
   async function remove(boostId: string): Promise<void> {
     const boost = get(boostId);
     host.unregisterStyle(styleId(boostId));
+    registeredStyleMatches.delete(boostId);
     host.unregisterScript(scriptId(boostId));
     if (boost) {
       for (const site of boostHosts(boost)) {
@@ -461,8 +637,11 @@ export function createEngine(host: Host) {
       }
     }
     appliedSignatures.delete(boostId);
+    appliedCss.delete(boostId);
+    appliedJs.delete(boostId);
     diskSnapshot.delete(boostId);
     boosts = boosts.filter((entry) => entry.id !== boostId);
+    void syncSubWatches();
     await host.remove(boostDir(boostId));
   }
 
@@ -527,6 +706,25 @@ export function createEngine(host: Host) {
     await host.storageSet(SETTINGS_KEY, settings);
   }
 
+  async function setWatchMode(watchMode: boolean): Promise<void> {
+    settings = { ...settings, watchMode };
+    await host.storageSet(SETTINGS_KEY, settings);
+    if (watchMode) await startWatching();
+    else {
+      if (watchId !== null) {
+        host.unwatch(watchId);
+        watchId = null;
+      }
+      stopSubWatches();
+    }
+  }
+
+  function setWatchedBoost(boostId: string | null): void {
+    if (watchedBoostId === boostId) return;
+    watchedBoostId = boostId;
+    void syncSubWatches();
+  }
+
   async function setDir(nextDir: string): Promise<void> {
     const clean = nextDir.trim().replace(/\/$/, "");
     if (!clean) throw new Error("Folder path is empty.");
@@ -536,6 +734,9 @@ export function createEngine(host: Host) {
     dir = clean;
     diskSnapshot.clear();
     appliedSignatures.clear();
+    registeredStyleMatches.clear();
+    appliedCss.clear();
+    appliedJs.clear();
     await loadAll();
     applyAll();
     await startWatching();
@@ -548,6 +749,9 @@ export function createEngine(host: Host) {
     await host.mkdir(dir);
     diskSnapshot.clear();
     appliedSignatures.clear();
+    registeredStyleMatches.clear();
+    appliedCss.clear();
+    appliedJs.clear();
     await loadAll();
     applyAll();
     await startWatching();
@@ -618,15 +822,22 @@ export function createEngine(host: Host) {
     }
   }
 
-  // Force a boost back in sync with its files: re-read from disk, reapply
-  // styles/scripts, and reload matching tabs so JS changes land too.
-  async function reloadBoost(boostId: string): Promise<{ boost: Boost; tabs: number }> {
-    await loadAll();
-    applyAll();
-    const boost = get(boostId);
-    if (!boost) throw new Error("That boost no longer exists on disk.");
-    const tabs = await reloadMatching(boost);
-    return { boost, tabs };
+  // Sync a boost's files from disk and apply styles live without reloading
+  // the page. Only reloads matching tabs when reloadTabs is true (e.g. JS edits).
+  async function reloadBoost(
+    boostId: string,
+    options: { reloadTabs?: boolean } = {},
+  ): Promise<{ boost: Boost; tabs: number; cssChanged: boolean; jsChanged: boolean }> {
+    const synced = await syncBoostFiles(boostId);
+    if (!synced) throw new Error("That boost no longer exists on disk.");
+    const tabs = options.reloadTabs === false ? 0 : await reloadMatching(synced.boost);
+    return { boost: synced.boost, tabs, cssChanged: synced.cssChanged, jsChanged: synced.jsChanged };
+  }
+
+  async function syncBoost(boostId: string): Promise<{ boost: Boost; changed: boolean; cssChanged: boolean; jsChanged: boolean }> {
+    const synced = await syncBoostFiles(boostId);
+    if (!synced) throw new Error("That boost no longer exists on disk.");
+    return synced;
   }
 
   async function reloadMatching(boost: Boost): Promise<number> {
@@ -724,6 +935,10 @@ export function createEngine(host: Host) {
     toggleForUrl,
     setAllOff,
     setPopGeom,
+    watchMode: isWatchMode,
+    setWatchMode,
+    setWatchedBoost,
+    lastLiveUpdate: () => lastUpdate,
     setDir,
     resetDir,
     addZap,
@@ -734,6 +949,7 @@ export function createEngine(host: Host) {
     clearPick,
     reloadMatching,
     reloadBoost,
+    syncBoost,
     importFromArc,
     openPanel,
     closePanel,

@@ -11,9 +11,12 @@ function fakeHost() {
   const siteThemes = new Map<string, unknown>();
   const reloads: string[] = [];
   const broadcasts: { topic: string; payload: unknown }[] = [];
+  const watched = new Map<number, { path: string; onChange: (path: string) => void }>();
+  const styleUpdates: { id: string; css: string }[] = [];
   const docks = new Map<number, { id: string; title: string; edge: string; view: string }>();
   const slots = new Map<number, { slot: string; view: string; export?: string; props?: unknown }>();
   let nextHandle = 100;
+  let nextWatch = 1;
   const tabs: TabLike[] = [
     { id: "tab-1", url: "https://www.wikipedia.org/wiki/Boost", title: "Boost", favicon: null },
     { id: "tab-2", url: "https://example.com/", title: "Example", favicon: null },
@@ -60,12 +63,24 @@ function fakeHost() {
       dirs.delete(path);
     },
     exists: async (path) => files.has(path) || dirs.has(path),
-    watch: async () => 1,
-    unwatch: () => {},
+    watch: async (path, onChange) => {
+      const id = nextWatch++;
+      watched.set(id, { path, onChange });
+      return id;
+    },
+    unwatch: (id) => {
+      watched.delete(id);
+    },
     openPath: async () => {},
     registerStyle: (style) => {
       styles.set(style.id, style);
       return style.id;
+    },
+    updateStyle: (id, css) => {
+      const existing = styles.get(id);
+      if (!existing) throw new Error(`there's no style ${id}`);
+      styles.set(id, { ...existing, css });
+      styleUpdates.push({ id, css });
     },
     unregisterStyle: (id) => styles.delete(id),
     registerScript: (script) => {
@@ -103,7 +118,7 @@ function fakeHost() {
     unregisterMount: async (handle) => docks.delete(handle) || slots.delete(handle),
   };
 
-  return { host, files, dirs, storage, styles, scripts, siteThemes, reloads, broadcasts, docks, slots };
+  return { host, files, dirs, storage, styles, scripts, siteThemes, reloads, broadcasts, docks, slots, watched, styleUpdates };
 }
 
 test("init seeds disabled examples and registers nothing for them", async () => {
@@ -355,4 +370,56 @@ test("remove deletes files and registrations", async () => {
   assert.equal(fake.scripts.size, 0);
   assert.equal(fake.files.has(`/cfg/boosts/${boost.id}/boost.json`), false);
   assert.equal(engine.get(boost.id), null);
+});
+
+test("syncBoost pushes styles.css live via updateStyle without reloading tabs", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const boost = await engine.newBoostForUrl("https://www.wikipedia.org/wiki/Boost");
+  await engine.upsert({ ...boost, css: "h1 { color: navy !important; }" });
+  assert.equal(fake.styleUpdates.length, 0);
+  assert.equal(fake.reloads.length, 0);
+
+  // Edit styles.css directly on disk.
+  fake.files.set(`/cfg/boosts/${boost.id}/styles.css`, "h1 { color: crimson !important; }");
+  const first = await engine.syncBoost(boost.id);
+  assert.equal(first.changed, true);
+  assert.equal(first.cssChanged, true);
+  assert.equal(first.jsChanged, false);
+  assert.equal(fake.reloads.length, 0);
+  assert.equal(fake.styleUpdates.length, 1);
+  assert.match(fake.styles.get(`boost-${boost.id}-style`)?.css ?? "", /crimson/);
+  assert.equal(engine.lastLiveUpdate()?.boostId, boost.id);
+  assert.equal(engine.lastLiveUpdate()?.kind, "css");
+
+  // Calling syncBoost again with no further disk edits is a no-op.
+  const second = await engine.syncBoost(boost.id);
+  assert.equal(second.changed, false);
+  assert.equal(fake.styleUpdates.length, 1);
+  assert.equal(fake.reloads.length, 0);
+});
+
+test("watch mode registers subfolder watches and toggles cleanly", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const paths = () => [...fake.watched.values()].map((entry) => entry.path);
+  assert.ok(paths().includes("/cfg/boosts"));
+  assert.ok(paths().includes("/cfg/boosts/example-wikipedia-reading"));
+
+  const boost = await engine.newBoostForUrl("https://example.com/");
+  engine.setWatchedBoost(boost.id);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(paths().includes(`/cfg/boosts/${boost.id}`));
+
+  // Pausing watch mode drops all watches; resuming brings them back.
+  await engine.setWatchMode(false);
+  assert.equal(engine.watchMode(), false);
+  assert.equal(fake.watched.size, 0);
+
+  await engine.setWatchMode(true);
+  assert.equal(engine.watchMode(), true);
+  assert.ok(paths().includes("/cfg/boosts"));
+  assert.ok(paths().includes(`/cfg/boosts/${boost.id}`));
 });

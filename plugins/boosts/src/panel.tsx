@@ -252,16 +252,24 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
   const wiringGen = cx.useRef<number>(0);
   const lastTick = cx.useRef<number>(0);
   const intervalId = cx.useRef<ReturnType<typeof setInterval> | null>(null);
+  const watchIntervalId = cx.useRef<ReturnType<typeof setInterval> | null>(null);
   const statusTimer = cx.useRef<ReturnType<typeof setTimeout> | null>(null);
   const boostsJson = cx.useRef<string>("");
   const selectedRef = cx.useRef<string>("");
+  const watchedIdRef = cx.useRef<string | null>(null);
+  const lastLiveAtRef = cx.useRef<number>(0);
+  const watchBusyRef = cx.useRef<boolean>(false);
   const autoKeyRef = cx.useRef<string>("");
+  const [watchMode, setWatchModeState] = cx.useState<boolean>(() => engine.watchMode());
 
   const selected = boosts.find((boost) => boost.id === selectedId) ?? null;
   const tabHost = tab && isWebUrl(tab.url) ? hostOf(tab.url) : "";
   const siteBoosts = tab && isWebUrl(tab.url) ? boostsForUrl(boosts, tab.url) : [];
+  const activeWatchBoost = siteBoosts[0] ?? selected ?? null;
   const allOff = engine.settings().allOff === true;
   const onCount = boosts.filter((boost) => boost.enabled).length;
+  watchedIdRef.current = activeWatchBoost?.id ?? null;
+  engine.setWatchedBoost(watchMode ? watchedIdRef.current : null);
 
   const say = (text: string, kind: Status["kind"] = "ok") => {
     setStatus({ text, kind });
@@ -320,6 +328,19 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
     void commit({ ...selected, rules }, success);
   };
 
+  const announceLiveUpdate = () => {
+    const live = engine.lastLiveUpdate();
+    if (!live || live.at <= lastLiveAtRef.current) return;
+    lastLiveAtRef.current = live.at;
+    if (live.kind === "js") {
+      say(`${live.boostName}: script.js changed — reload tab to run it.`, "info");
+    } else if (live.kind === "both") {
+      say(`${live.boostName}: CSS updated live · reload tab for script.js.`, "info");
+    } else {
+      say(`Live updated ${live.boostName} (styles.css).`);
+    }
+  };
+
   // Wiring: subscriptions + poll. A dock close/reopen cycle can leave a
   // previous wiring dead while the view instance survives, so wiring is
   // re-established whenever the poll tick goes stale. Handlers from older
@@ -331,9 +352,13 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
     wiringGen.current += 1;
     const gen = wiringGen.current;
     if (intervalId.current) clearInterval(intervalId.current);
+    if (watchIntervalId.current) clearInterval(watchIntervalId.current);
     void engine
       .refresh()
-      .then((list) => refreshList(list, false))
+      .then((list) => {
+        setWatchModeState(engine.watchMode());
+        refreshList(list, false);
+      })
       .catch((error) => say(errorText(error), "error"));
     setDirDraft(engine.dir());
     activeChanged.on((next: TabLike | null) => {
@@ -373,11 +398,37 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
         void engine.refresh().then((list) => refreshList(list));
       }
     });
+    // Fast targeted watch tick while the panel is open: checks only the
+    // active site's boost folder every 350ms so styles.css edits apply live
+    // without a page reload even if an editor uses atomic temp-file saves.
+    watchIntervalId.current = setInterval(() => {
+      if (gen !== wiringGen.current) return;
+      if (!engine.watchMode() || watchBusyRef.current) return;
+      const targetId = watchedIdRef.current;
+      if (!targetId) return;
+      watchBusyRef.current = true;
+      void engine
+        .syncBoost(targetId)
+        .then((res) => {
+          if (res.changed) {
+            refreshList(engine.list());
+          }
+          announceLiveUpdate();
+        })
+        .catch(() => {
+          // Folder may have been removed; the 2s full refresh reconciles it.
+        })
+        .finally(() => {
+          watchBusyRef.current = false;
+        });
+    }, 350);
     intervalId.current = setInterval(() => {
       if (gen !== wiringGen.current) return;
       lastTick.current = Date.now();
-      void engine.refresh().then((list) => {
+      const runner = engine.watchMode() ? engine.refresh() : Promise.resolve(engine.list());
+      void runner.then((list) => {
         if (JSON.stringify(list) !== boostsJson.current) refreshList(list);
+        announceLiveUpdate();
         const currentTab = detectTab();
         setTab((previous) => (previous?.url === currentTab?.url && previous?.id === currentTab?.id ? previous : currentTab));
         const nextDiag =
@@ -666,6 +717,25 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                   }}
                 />
                 <Btn
+                  label="Edit CSS"
+                  onClick={() => {
+                    const target = siteBoosts[0];
+                    if (!target) return;
+                    selectBoost(target);
+                    void realHost
+                      .openPath(`${engine.boostDir(target.id)}/styles.css`)
+                      .then(() => {
+                        say(
+                          watchMode
+                            ? `Watching ${target.name}/styles.css — saves update live without reload.`
+                            : `Opened ${target.name}/styles.css — turn on Live watch or click Apply file.`,
+                          "info",
+                        );
+                      })
+                      .catch((error) => say(errorText(error), "error"));
+                  }}
+                />
+                <Btn
                   label={selectedId === siteBoosts[0].id && editorOpen ? "Hide editor" : "Customize"}
                   quiet={!(selectedId === siteBoosts[0].id && editorOpen)}
                   onClick={() => {
@@ -674,6 +744,24 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                     selectBoost(target);
                     setEditorOpen(!(selectedId === target.id && editorOpen));
                     setListOpen(false);
+                  }}
+                />
+              </div>
+              <div class="flex flex-row items-center gap-2 pt-0.5">
+                <div class={`size-2 rounded-full shrink-0 ${watchMode && siteBoosts[0].enabled && !allOff ? "bg-success" : "bg-muted"}`} />
+                <div class="flex-1 min-w-0">
+                  <div class="text-xs text-muted truncate">
+                    {watchMode ? "Live watch · styles.css updates without reload" : "Live watch paused · edits won't auto-apply"}
+                  </div>
+                </div>
+                <Switch
+                  on={watchMode}
+                  onClick={() => {
+                    const next = !watchMode;
+                    setWatchModeState(next);
+                    void engine.setWatchMode(next).then(() => {
+                      say(next ? "Live watch on — CSS edits update this page without reload." : "Live watch paused.");
+                    });
                   }}
                 />
               </div>
@@ -751,15 +839,35 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
               <SwitchRow label="Enabled" on={selected.enabled} onClick={() => update({ enabled: !selected.enabled })} />
               <div class="flex flex-row flex-wrap gap-1.5">
                 <Btn
-                  label="Reload from file"
+                  label="Apply file"
                   primary
+                  onClick={() => {
+                    void engine
+                      .syncBoost(selected.id)
+                      .then(({ boost, changed, jsChanged }) => {
+                        refreshList(engine.list());
+                        selectBoost(boost);
+                        if (jsChanged) {
+                          say(`${boost.name}: CSS applied live · click Reload tab for script.js.`, "info");
+                        } else if (changed) {
+                          say(`Applied ${boost.name} from file live (no page reload).`);
+                        } else {
+                          say(`${boost.name} is already up to date with disk.`);
+                        }
+                      })
+                      .catch((error) => say(errorText(error), "error"));
+                  }}
+                />
+                <Btn
+                  label="Reload tab"
+                  quiet
                   onClick={() => {
                     void engine
                       .reloadBoost(selected.id)
                       .then(({ boost, tabs }) => {
                         refreshList(engine.list());
                         selectBoost(boost);
-                        say(`Reloaded ${boost.name} from file · ${tabs} tab${tabs === 1 ? "" : "s"} refreshed.`);
+                        say(`Reloaded ${boost.name} · ${tabs} tab${tabs === 1 ? "" : "s"} refreshed.`);
                       })
                       .catch((error) => say(errorText(error), "error"));
                   }}
@@ -1036,10 +1144,25 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
 
             <Disclosure title="Custom CSS" hint={selected.css.trim() ? `${selected.css.length} chars` : "styles.css"} open={openSection === "css"} onToggle={() => setOpenSection(openSection === "css" ? "none" : "css")}>
               <div class="text-xs text-muted w-full">
-                Applies live. Use `var(--boost-tint)` / `--arc-palette-*`. Edit in your editor for multi-line work.
+                {watchMode
+                  ? "Live watch is on — saving styles.css in your editor updates this page live without reloading."
+                  : "Live watch is paused — click Apply now after editing styles.css."}
               </div>
               <div class="flex flex-row flex-wrap gap-1.5">
                 <Btn label="Edit file" primary onClick={() => { void realHost.openPath(`${engine.boostDir(selected.id)}/styles.css`).catch((error) => say(errorText(error), "error")); }} />
+                <Btn
+                  label="Apply now"
+                  onClick={() => {
+                    void engine
+                      .syncBoost(selected.id)
+                      .then(({ boost, changed }) => {
+                        refreshList(engine.list());
+                        selectBoost(boost);
+                        say(changed ? `Applied ${boost.name}/styles.css live.` : "styles.css is already live.");
+                      })
+                      .catch((error) => say(errorText(error), "error"));
+                  }}
+                />
                 <Btn label="Paste" onClick={() => { void readText().then((text) => { if (text) update({ css: text }, "CSS pasted and applied."); else say("Clipboard is empty.", "error"); }); }} />
                 <Btn label="Copy" onClick={() => { void writeText(selected.css).then(() => say("CSS copied.")); }} />
               </div>
