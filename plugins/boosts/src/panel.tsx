@@ -36,7 +36,7 @@ import {
 import { engine, realHost } from "./instance.ts";
 import { TOPIC_PICK_DONE, TOPIC_PICKED } from "./picker.ts";
 
-type TabLike = { id: string; url: string; title: string; favicon?: string | null; loading?: boolean };
+type TabLike = { id: string; windowId?: string; url: string; title: string; favicon?: string | null; loading?: boolean; active?: boolean; lastActiveAt?: number };
 type Status = { text: string; kind: "ok" | "error" | "info" };
 
 function errorText(error: unknown): string {
@@ -178,20 +178,36 @@ function Disclosure(props: { title: string; hint?: string; open: boolean; onTogg
 
 // ---------- panel ----------
 
-export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext<{ popped?: boolean }>) {
+export default function BoostsPanel(
+  props: { popped?: boolean; windowId?: string },
+  cx: ViewContext<{ popped?: boolean; windowId?: string }>,
+) {
   const popped = props.popped === true;
+  const windowId = typeof props.windowId === "string" && props.windowId ? props.windowId : undefined;
   const [boosts, setBoosts] = cx.useState<Boost[]>([]);
-  // The open page: Ardia's active-tab call first; if it comes back empty
-  // (mid-navigation, focus quirks), fall back to the tab list, preferring
-  // tabs flagged active and then the most recently used one.
+  // The open page: when mounted for a specific window, follow that window's
+  // own active tab so multiple windows can inspect different websites at once.
   const diagRef = cx.useRef<{ activeUrl: string; tabs: number }>({ activeUrl: "", tabs: -1 });
   const detectTab = (): TabLike | null => {
+    const all = ((list() as TabLike[]) ?? []).filter((entry) => entry && entry.url);
+    if (windowId && windowId !== "__default__") {
+      const inWindow = all.filter((entry) => entry.windowId === windowId);
+      const activeInWindow = inWindow.find((entry) => entry.active);
+      if (activeInWindow) {
+        diagRef.current = { activeUrl: activeInWindow.url ?? "", tabs: -1 };
+        return activeInWindow;
+      }
+      if (inWindow.length > 0) {
+        inWindow.sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0));
+        diagRef.current = { activeUrl: inWindow[0].url ?? "", tabs: -1 };
+        return inWindow[0];
+      }
+    }
     const direct = active() as TabLike | null;
-    if (direct) {
+    if (direct && (!windowId || windowId === "__default__" || direct.windowId === windowId)) {
       diagRef.current = { activeUrl: direct.url ?? "", tabs: -1 };
       return direct;
     }
-    const all = ((list() as (TabLike & { active?: boolean; lastActiveAt?: number })[]) ?? []).filter((entry) => entry && entry.url);
     diagRef.current = { activeUrl: "", tabs: all.length };
     const actives = all.filter((entry) => entry.active);
     const pool = actives.length > 0 ? actives : all;
@@ -269,7 +285,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
   const allOff = engine.settings().allOff === true;
   const onCount = boosts.filter((boost) => boost.enabled).length;
   watchedIdRef.current = activeWatchBoost?.id ?? null;
-  engine.setWatchedBoost(watchMode ? watchedIdRef.current : null);
+  engine.setWatchedBoost(watchMode ? watchedIdRef.current : null, windowId);
 
   const say = (text: string, kind: Status["kind"] = "ok") => {
     setStatus({ text, kind });
@@ -332,12 +348,13 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
     const live = engine.lastLiveUpdate();
     if (!live || live.at <= lastLiveAtRef.current) return;
     lastLiveAtRef.current = live.at;
+    const filesLabel = live.files.length > 0 ? live.files.join(", ") : "styles.css";
     if (live.kind === "js") {
       say(`${live.boostName}: script.js changed — reload tab to run it.`, "info");
     } else if (live.kind === "both") {
-      say(`${live.boostName}: CSS updated live · reload tab for script.js.`, "info");
+      say(`${live.boostName}: ${filesLabel} updated live · reload tab for script.js.`, "info");
     } else {
-      say(`Live updated ${live.boostName} (styles.css).`);
+      say(`Live updated ${live.boostName} (${filesLabel}).`);
     }
   };
 
@@ -361,8 +378,9 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
       })
       .catch((error) => say(errorText(error), "error"));
     setDirDraft(engine.dir());
-    activeChanged.on((next: TabLike | null) => {
+    activeChanged.on(() => {
       if (gen !== wiringGen.current) return;
+      const next = detectTab();
       setTab(next);
       if (next && isWebUrl(next.url)) {
         const primary = primaryBoostForUrl(engine.list(), next.url);
@@ -466,7 +484,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
     if (!boost) return;
     try {
       setPicking(mode);
-      await engine.startPick(boost.id, mode);
+      await engine.startPick(boost.id, mode, windowId);
       say(mode === "zap" ? "Reloading the tab — click elements to hide them." : mode === "copy" ? "Reloading the tab — click an element to copy its styles." : "Reloading the tab — click an element to style it.", "info");
     } catch (error) {
       setPicking(null);
@@ -562,11 +580,11 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
             />
           </div>
           {popped ? (
-            <Btn label="Dock" quiet onClick={() => { void engine.dockBack().then(() => say("Docked.")); }} />
+            <Btn label="Dock" quiet onClick={() => { void engine.dockBack(windowId).then(() => say("Docked to this window.")); }} />
           ) : (
-            <Btn label="Pop out" quiet onClick={() => { void engine.popOut().then((ok) => { if (!ok) say("Pop-out failed — the overlay slot refused the panel.", "error"); }); }} />
+            <Btn label="Pop out" quiet onClick={() => { void engine.popOut(windowId).then((ok) => { if (!ok) say("Pop-out failed — the overlay slot refused the panel.", "error"); }); }} />
           )}
-          <Btn label="Close" quiet onClick={() => void (popped ? engine.closePopped() : engine.closePanel())} />
+          <Btn label="Close" quiet onClick={() => void (popped ? engine.closePopped(windowId) : engine.closePanel(windowId))} />
         </div>
         {status.text ? (
           <div class="flex flex-row items-center gap-2">
@@ -751,7 +769,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                 <div class={`size-2 rounded-full shrink-0 ${watchMode && siteBoosts[0].enabled && !allOff ? "bg-success" : "bg-muted"}`} />
                 <div class="flex-1 min-w-0">
                   <div class="text-xs text-muted truncate">
-                    {watchMode ? "Live watch · styles.css updates without reload" : "Live watch paused · edits won't auto-apply"}
+                    {watchMode ? "Live watch · styles.css & boost.json update live" : "Live watch paused · edits won't auto-apply"}
                   </div>
                 </div>
                 <Switch
@@ -1405,6 +1423,16 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
             <div class="text-xs text-accent pr-0.5">◢</div>
           </div>
         </div>
+      </div>
+    );
+  }
+
+  if (windowId) {
+    return (
+      <div class="absolute top-2 right-2 bottom-2 w-[360px] flex flex-col rounded-2xl border border-border bg-background text-foreground shadow-lg overflow-hidden">
+        {header}
+        {body}
+        {modal}
       </div>
     );
   }

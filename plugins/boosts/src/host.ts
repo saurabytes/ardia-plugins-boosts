@@ -24,9 +24,9 @@ function wireWatchEvents(): void {
   });
 }
 
-function toTab(tab: { id: string; url: string; title: string; favicon?: string | null } | null): TabLike | null {
+function toTab(tab: { id: string; windowId?: string; url: string; title: string; favicon?: string | null; active?: boolean } | null): TabLike | null {
   if (!tab) return null;
-  return { id: tab.id, url: tab.url, title: tab.title, favicon: tab.favicon ?? null };
+  return { id: tab.id, windowId: tab.windowId, url: tab.url, title: tab.title, favicon: tab.favicon ?? null, active: tab.active };
 }
 
 export const realHost: Host = {
