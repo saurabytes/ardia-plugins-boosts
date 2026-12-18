@@ -159,7 +159,7 @@ export default function ClipperPanel(_props: {}, cx: ViewContext<{}>) {
             <div class="flex flex-col flex-1 min-w-0">
               <div class="text-base font-semibold w-full">Clipper</div>
               <div class="text-xs text-muted w-full truncate">
-                {clips.length} clip{clips.length === 1 ? "" : "s"} · markdown files
+                {`${clips.length} clip${clips.length === 1 ? "" : "s"} · markdown files`}
               </div>
             </div>
             <Btn label="Close" onClick={() => void engine.closePanel()} />

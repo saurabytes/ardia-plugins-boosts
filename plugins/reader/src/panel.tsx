@@ -128,7 +128,7 @@ export default function ReaderPanel(_props: {}, cx: ViewContext<{}>) {
           {state.status === "loading" ? (
             <div class="flex flex-col items-center gap-2 py-10">
               <div class="text-sm font-medium">Extracting article…</div>
-              <div class="text-xs text-muted">Reading {state.host || "this page"} and stripping the clutter.</div>
+              <div class="text-xs text-muted">{`Reading ${state.host || "this page"} and stripping the clutter.`}</div>
             </div>
           ) : state.status === "error" ? (
             <div class="flex flex-col items-center gap-2 py-10">
@@ -150,7 +150,7 @@ export default function ReaderPanel(_props: {}, cx: ViewContext<{}>) {
 
         <div class="flex flex-row items-center gap-2 px-5 py-2 border-t border-border shrink-0">
           <div class="flex-1 min-w-0"><div class="text-xs text-muted">⇧⌘R toggles Reader · navigating away closes it</div></div>
-          {article ? <div class="text-xs text-muted">{article.blocks.length} blocks</div> : null}
+          {article ? <div class="text-xs text-muted">{`${article.blocks.length} blocks`}</div> : null}
         </div>
       </div>
     </div>

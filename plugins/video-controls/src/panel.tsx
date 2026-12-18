@@ -227,7 +227,7 @@ export default function VideoControlsPanel(_props: {}, cx: ViewContext<{}>) {
             ) : state.status === "waiting" ? (
               <div class="flex flex-col gap-2">
                 <div class="text-xs text-muted w-full">
-                  The video controller is registered for {state.host}, but page scripts only start on navigation — this already-open tab needs one reload before controls connect.
+                  {`The video controller is registered for ${state.host}, but page scripts only start on navigation — this already-open tab needs one reload before controls connect.`}
                 </div>
                 <div class="flex flex-row flex-wrap gap-1.5">
                   <Btn
@@ -245,7 +245,7 @@ export default function VideoControlsPanel(_props: {}, cx: ViewContext<{}>) {
               </div>
             ) : state.status === "no-video" || !video ? (
               <div class="flex flex-col gap-2">
-                <div class="text-xs text-muted w-full">Connected to {state.host}, but no video found on this page yet. Start a video, then check again.</div>
+                <div class="text-xs text-muted w-full">{`Connected to ${state.host}, but no video found on this page yet. Start a video, then check again.`}</div>
                 <div class="flex flex-row flex-wrap gap-1.5">
                   <Btn label="Check again" onClick={() => { engine.requestState(); setTimeout(refresh, 150); }} />
                 </div>
@@ -283,7 +283,7 @@ export default function VideoControlsPanel(_props: {}, cx: ViewContext<{}>) {
                 </div>
 
                 <div class="flex flex-col gap-1">
-                  <div class="text-xs text-muted w-full">Speed{rememberedHere ? ` · remembered for this site: ${speedLabel(rememberedHere)}` : ""}</div>
+                  <div class="text-xs text-muted w-full">{`Speed${rememberedHere ? ` · remembered for this site: ${speedLabel(rememberedHere)}` : ""}`}</div>
                   <Segmented
                     options={SPEED_STEPS.map((step) => ({ value: String(step), label: speedLabel(step) }))}
                     value={speedValue}
@@ -292,7 +292,7 @@ export default function VideoControlsPanel(_props: {}, cx: ViewContext<{}>) {
                 </div>
 
                 <div class="flex flex-row items-center gap-2">
-                  <div class="flex-1 min-w-0"><div class="text-xs text-muted">Volume {video.muted ? "muted" : `${volumePercent(video.volume)}%`}</div></div>
+                  <div class="flex-1 min-w-0"><div class="text-xs text-muted">{`Volume ${video.muted ? "muted" : `${volumePercent(video.volume)}%`}`}</div></div>
                   <Btn label="−" onClick={() => send({ type: "set-volume", volume: clampVolume(video.volume - LIMITS.VOLUME_STEP) })} />
                   <Btn label="+" onClick={() => send({ type: "set-volume", volume: clampVolume(video.volume + LIMITS.VOLUME_STEP) })} />
                 </div>

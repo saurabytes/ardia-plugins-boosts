@@ -319,8 +319,7 @@ export default function SiteNotesPanel(_props: {}, cx: ViewContext<{}>) {
             <div class="flex flex-col flex-1 min-w-0">
               <div class="text-base font-semibold whitespace-nowrap">Site Notes</div>
               <div class="text-xs text-muted whitespace-nowrap truncate">
-                {notes.length} note{notes.length === 1 ? "" : "s"}
-                {pinnedCount > 0 ? ` · ${pinnedCount} pinned` : ""} · markdown files
+                {`${notes.length} note${notes.length === 1 ? "" : "s"}${pinnedCount > 0 ? ` · ${pinnedCount} pinned` : ""} · markdown files`}
               </div>
             </div>
             <Btn label="Close" onClick={() => void engine.closePanel()} />
@@ -353,7 +352,7 @@ export default function SiteNotesPanel(_props: {}, cx: ViewContext<{}>) {
             )}
             {resolution.kind === "inherited" ? (
               <div class="text-xs text-muted w-full">
-                No note for {tabHost} itself — showing the {resolution.matchedHost} note. Edits below change that parent note; create an own note to keep {tabHost} separate.
+                {`No note for ${tabHost} itself — showing the ${resolution.matchedHost} note. Edits below change that parent note; create an own note to keep ${tabHost} separate.`}
               </div>
             ) : null}
             <div class="flex flex-row flex-wrap gap-1.5">
@@ -412,7 +411,7 @@ export default function SiteNotesPanel(_props: {}, cx: ViewContext<{}>) {
                   <div class="flex flex-col flex-1 min-w-0">
                     <div class="text-sm font-medium truncate">{selected.title}</div>
                     <div class="text-xs text-muted truncate">
-                      {selected.host} · updated {shortDate(selected.updatedAt)} · {selected.body.length} chars
+                      {`${selected.host} · updated ${shortDate(selected.updatedAt)} · ${selected.body.length} chars`}
                     </div>
                   </div>
                   {selected.pinned ? <Badge label="Pinned" /> : null}
