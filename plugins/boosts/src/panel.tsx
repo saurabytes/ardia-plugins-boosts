@@ -643,11 +643,12 @@ export default function BoostsPanel(
               <div class={`size-2 rounded-full shrink-0 ${boost.enabled && !allOff ? "bg-success" : "bg-muted"}`} />
               <div class="flex flex-col flex-1 min-w-0">
                 <div class="text-xs font-medium truncate">{boost.name}</div>
-                <div class="text-xs text-muted truncate">{boost.enabled ? "Active on this site" : "Off"}</div>
+                <div class="text-xs text-muted truncate">
+                  {`${boost.enabled ? "Active" : "Off"}${boost.matches[0] ? ` · ${boost.matches[0]}` : ""}`}
+                </div>
               </div>
               <Btn
-                label={selectedId === boost.id && editorOpen ? "Editing" : "Edit"}
-                quiet={!(selectedId === boost.id && editorOpen)}
+                label={selectedId === boost.id && editorOpen ? "Close editor" : "Edit"}
                 active={selectedId === boost.id && editorOpen}
                 onClick={() => {
                   selectBoost(boost);
@@ -753,17 +754,6 @@ export default function BoostsPanel(
                       .catch((error) => say(errorText(error), "error"));
                   }}
                 />
-                <Btn
-                  label={selectedId === siteBoosts[0].id && editorOpen ? "Hide editor" : "Customize"}
-                  quiet={!(selectedId === siteBoosts[0].id && editorOpen)}
-                  onClick={() => {
-                    const target = siteBoosts[0];
-                    if (!target) return;
-                    selectBoost(target);
-                    setEditorOpen(!(selectedId === target.id && editorOpen));
-                    setListOpen(false);
-                  }}
-                />
               </div>
               <div class="flex flex-row items-center gap-2 pt-0.5">
                 <div class={`size-2 rounded-full shrink-0 ${watchMode && siteBoosts[0].enabled && !allOff ? "bg-success" : "bg-muted"}`} />
@@ -788,7 +778,7 @@ export default function BoostsPanel(
         </Card>
       </div>
 
-      {selected && !editorOpen ? (
+      {selected && !editorOpen && !siteBoosts.some((b) => b.id === selected.id) ? (
         <div class="flex flex-col gap-2 w-full">
           <Card>
             <div class="flex flex-row items-center gap-2">
