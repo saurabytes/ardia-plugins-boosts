@@ -14,7 +14,7 @@ function fakeHost() {
   const watched = new Map<number, { path: string; onChange: (path: string) => void }>();
   const styleUpdates: { id: string; css: string }[] = [];
   const docks = new Map<number, { id: string; title: string; edge: string; view: string }>();
-  const slots = new Map<number, { slot: string; key?: string; view: string; export?: string; props?: unknown }>();
+  const slots = new Map<number, { slot: string; key?: string; mode?: string; view: string; export?: string; props?: unknown }>();
   let nextHandle = 100;
   let nextWatch = 1;
   let activeTabIndex = 0;
@@ -289,7 +289,8 @@ test("panel opens on init in the active window only and toggles closed and open"
   assert.equal(engine.panelOpen(), true);
   assert.equal(fake.docks.size, 0);
   assert.equal(fake.slots.size, 1);
-  assert.equal([...fake.slots.values()][0].slot, "content.overlay");
+  assert.equal([...fake.slots.values()][0].slot, "content.root");
+  assert.equal([...fake.slots.values()][0].mode, "wrap");
   assert.equal([...fake.slots.values()][0].key, "tab-1");
   assert.deepEqual([...fake.slots.values()][0].props, { windowId: "win-1", popped: false });
 
@@ -370,6 +371,8 @@ test("popOut floats the panel in the overlay slot; dockBack returns it to the wi
   assert.equal(await engine.togglePanel(), false);
   assert.equal(engine.isPopped(), false);
   assert.equal(fake.slots.size, 1);
+  assert.equal([...fake.slots.values()][0].slot, "content.root");
+  assert.equal([...fake.slots.values()][0].mode, "wrap");
   assert.deepEqual([...fake.slots.values()][0].props, { windowId: "win-1", popped: false });
   assert.equal(engine.panelOpens(), opensBefore + 1);
 
@@ -378,6 +381,8 @@ test("popOut floats the panel in the overlay slot; dockBack returns it to the wi
   assert.equal(await engine.dockBack(), true);
   assert.equal(engine.isPopped(), false);
   assert.equal(fake.slots.size, 1);
+  assert.equal([...fake.slots.values()][0].slot, "content.root");
+  assert.equal([...fake.slots.values()][0].mode, "wrap");
   assert.deepEqual([...fake.slots.values()][0].props, { windowId: "win-1", popped: false });
 });
 

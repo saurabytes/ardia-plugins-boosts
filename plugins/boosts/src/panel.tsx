@@ -5,7 +5,7 @@
 // external file edits flow back in through the folder watch + a poll.
 
 import type { ViewContext } from "ardia/ui";
-import { Favicon, LiquidGlass, Modal, TextInput } from "ardia/widgets";
+import { Favicon, LiquidGlass, Modal, NativeSlot, TextInput } from "ardia/widgets";
 import { active, activeChanged, list, updated } from "ardia/tabs";
 import { message } from "ardia/extensions";
 import { readText, writeText } from "ardia/clipboard";
@@ -262,7 +262,17 @@ export default function BoostsPanel(
     geomRef.current = next;
     setGeomState(next);
   };
-  const dragRef = cx.useRef<{ mode: "move" | "resize"; sx: number; sy: number; x0: number; y0: number; w0: number; h0: number } | null>(null);
+  const dragRef = cx.useRef<{
+    mode: "move" | "resize";
+    sx: number;
+    sy: number;
+    x0: number;
+    y0: number;
+    w0: number;
+    h0: number;
+    active: boolean;
+    startedAt: number;
+  } | null>(null);
   const [dragging, setDragging] = cx.useState<boolean>(false);
   const wired = cx.useRef<boolean>(false);
   const wiringGen = cx.useRef<number>(0);
@@ -521,8 +531,20 @@ export default function BoostsPanel(
     if (!popped) return;
     if (typeof payload?.x !== "number" || typeof payload?.y !== "number") return;
     const g = geomRef.current;
-    dragRef.current = { mode, sx: payload.x, sy: payload.y, x0: g.x, y0: g.y, w0: g.w, h0: g.h };
-    setDragging(true);
+    // Wait until the pointer actually moves >= 3px before expanding the
+    // full-viewport drag backdrop so ordinary clicks on the header never
+    // risk leaving the overlay blocking page interaction.
+    dragRef.current = {
+      mode,
+      sx: payload.x,
+      sy: payload.y,
+      x0: g.x,
+      y0: g.y,
+      w0: g.w,
+      h0: g.h,
+      active: false,
+      startedAt: Date.now(),
+    };
   };
   const dragMove = (payload: { x: number; y: number }) => {
     const drag = dragRef.current;
@@ -530,6 +552,11 @@ export default function BoostsPanel(
     if (typeof payload?.x !== "number" || typeof payload?.y !== "number") return;
     const dx = payload.x - drag.sx;
     const dy = payload.y - drag.sy;
+    if (!drag.active) {
+      if (Math.abs(dx) < 3 && Math.abs(dy) < 3) return;
+      drag.active = true;
+      setDragging(true);
+    }
     const cur = geomRef.current;
     const next =
       drag.mode === "move"
@@ -547,8 +574,9 @@ export default function BoostsPanel(
     setGeom(next);
   };
   const dragEnd = () => {
-    if (!dragRef.current && !dragging) return;
+    const wasActive = dragRef.current?.active === true || dragging;
     dragRef.current = null;
+    if (!wasActive) return;
     setDragging(false);
     void engine.setPopGeom(geomRef.current);
   };
@@ -1394,6 +1422,13 @@ export default function BoostsPanel(
     return (
       <div
         class={dragging ? "absolute inset-0 bg-black/1" : `absolute ${box}`}
+        onMouseDown={() => {
+          // Recovery guard: if mouseUp was ever dropped (e.g. released outside
+          // the window), a click on the backdrop immediately releases the drag.
+          if (dragging && (!dragRef.current || Date.now() - dragRef.current.startedAt > 120)) {
+            dragEnd();
+          }
+        }}
         onMouseMove={dragMove}
         onMouseUp={dragEnd}
         onKeyDown={(payload) => {
@@ -1419,10 +1454,15 @@ export default function BoostsPanel(
 
   if (windowId) {
     return (
-      <div class="absolute top-2 right-2 bottom-2 w-[360px] flex flex-col rounded-2xl border border-border bg-background text-foreground shadow-lg overflow-hidden">
-        {header}
-        {body}
-        {modal}
+      <div class="flex flex-row size-full">
+        <div class="flex-1 min-w-0 h-full">
+          <NativeSlot />
+        </div>
+        <div class="w-[340px] shrink-0 h-full border-l border-border bg-background text-foreground flex flex-col">
+          {header}
+          {body}
+          {modal}
+        </div>
       </div>
     );
   }

@@ -80,7 +80,14 @@ export interface Host {
   broadcast(topic: string, payload: unknown): number;
   notify(title: string, body: string): Promise<void>;
   registerDock(options: { id: string; title: string; edge: string; view: string }): Promise<number>;
-  registerSlot(options: { slot: string; key?: string; view: string; export?: string; props?: unknown }): Promise<number>;
+  registerSlot(options: {
+    slot: string;
+    key?: string;
+    mode?: "prepend" | "append" | "wrap" | "replace";
+    view: string;
+    export?: string;
+    props?: unknown;
+  }): Promise<number>;
   unregisterMount(handle: number): Promise<boolean>;
 }
 
@@ -167,23 +174,34 @@ export function createEngine(host: Host) {
     return windowKeyOf(resolveTargetTab());
   }
 
-  // Per-window panels: Ardia's dock rail is global across every open window,
-  // whereas content.overlay accepts a TabId key and only mounts inside the
-  // window showing that tab. Keying each window's panel by its active tab ID
-  // scopes the panel to the window where it was opened and lets multiple
-  // windows show independent Boosts panels for different websites at once.
+  // Per-window panels: Ardia's dock rail is global across every open window.
+  // For sidebar mode (!popped), wrap content.root keyed by the window's active
+  // tabId so the webpage shrinks cleanly alongside a true right-edge sidebar in
+  // ONLY that window (never overlapping or blocking page interaction). For
+  // pop-out mode (popped), mount in content.overlay keyed by that same tabId.
   async function mountWindowPanel(wKey: string, tab: TabLike, popped: boolean): Promise<boolean> {
     const existing = windowPanels.get(wKey);
     if (existing && existing.tabId === tab.id && existing.popped === popped) return true;
     let handle: number;
     try {
-      handle = await host.registerSlot({
-        slot: "content.overlay",
-        key: tab.id,
-        view: "src/panel.tsx",
-        export: "default",
-        props: { windowId: wKey, popped },
-      });
+      handle = await host.registerSlot(
+        popped
+          ? {
+              slot: "content.overlay",
+              key: tab.id,
+              view: "src/panel.tsx",
+              export: "default",
+              props: { windowId: wKey, popped: true },
+            }
+          : {
+              slot: "content.root",
+              key: tab.id,
+              mode: "wrap",
+              view: "src/panel.tsx",
+              export: "default",
+              props: { windowId: wKey, popped: false },
+            },
+      );
     } catch {
       return false;
     }
