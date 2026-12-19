@@ -179,10 +179,9 @@ function Disclosure(props: { title: string; hint?: string; open: boolean; onTogg
 // ---------- panel ----------
 
 export default function BoostsPanel(
-  props: { popped?: boolean; windowId?: string },
-  cx: ViewContext<{ popped?: boolean; windowId?: string }>,
+  props: { windowId?: string },
+  cx: ViewContext<{ windowId?: string }>,
 ) {
-  const popped = props.popped === true;
   const windowId = typeof props.windowId === "string" && props.windowId ? props.windowId : undefined;
   const [boosts, setBoosts] = cx.useState<Boost[]>([]);
   // The open page: when mounted for a specific window, follow that window's
@@ -232,48 +231,15 @@ export default function BoostsPanel(
   const [listOpen, setListOpen] = cx.useState<boolean>(false);
   const [editorOpen, setEditorOpen] = cx.useState<boolean>(false);
   const [openSection, setOpenSection] = cx.useState<"color" | "type" | "zap" | "rules" | "css" | "js" | "none">("color");
-  const DEFAULT_GEOM = { x: 12, y: 12, w: 384, h: 600 };
-  const initGeom = (): { x: number; y: number; w: number; h: number } => {
-    const saved = engine.settings().popGeom;
-    if (
-      !saved ||
-      !Number.isFinite(saved.x) ||
-      !Number.isFinite(saved.y) ||
-      !Number.isFinite(saved.w) ||
-      !Number.isFinite(saved.h) ||
-      saved.x < 0 ||
-      saved.y < 0 ||
-      saved.x > 1200 ||
-      saved.y > 700
-    ) {
-      if (saved) void engine.setPopGeom(DEFAULT_GEOM);
-      return { ...DEFAULT_GEOM };
-    }
-    return {
-      x: Math.round(saved.x),
-      y: Math.round(saved.y),
-      w: Math.min(720, Math.max(300, Math.round(saved.w))),
-      h: Math.min(1000, Math.max(320, Math.round(saved.h))),
-    };
+  const [sidebarWidth, setSidebarWidthState] = cx.useState<number>(() => engine.sidebarWidth());
+  const sidebarWidthRef = cx.useRef<number>(sidebarWidth);
+  const setSidebarWidth = (next: number) => {
+    sidebarWidthRef.current = next;
+    setSidebarWidthState(next);
   };
-  const [geom, setGeomState] = cx.useState<{ x: number; y: number; w: number; h: number }>(initGeom);
-  const geomRef = cx.useRef<{ x: number; y: number; w: number; h: number }>(geom);
-  const setGeom = (next: { x: number; y: number; w: number; h: number }) => {
-    geomRef.current = next;
-    setGeomState(next);
-  };
-  const dragRef = cx.useRef<{
-    mode: "move" | "resize";
-    sx: number;
-    sy: number;
-    x0: number;
-    y0: number;
-    w0: number;
-    h0: number;
-    active: boolean;
-    startedAt: number;
-  } | null>(null);
-  const [dragging, setDragging] = cx.useState<boolean>(false);
+  const [sidebarSide, setSidebarSideState] = cx.useState<"left" | "right">(() => engine.sidebarSide());
+  const resizeRef = cx.useRef<{ sx: number; w0: number; side: "left" | "right" } | null>(null);
+  const [resizing, setResizing] = cx.useState<boolean>(false);
   const wired = cx.useRef<boolean>(false);
   const wiringGen = cx.useRef<number>(0);
   const lastTick = cx.useRef<number>(0);
@@ -527,58 +493,25 @@ export default function BoostsPanel(
     ...(boost.rules.length > 0 ? [`${boost.rules.length} rule${boost.rules.length === 1 ? "" : "s"}`] : []),
   ];
 
-  const dragStart = (mode: "move" | "resize") => (payload: { x: number; y: number }) => {
-    if (!popped) return;
-    if (typeof payload?.x !== "number" || typeof payload?.y !== "number") return;
-    const g = geomRef.current;
-    // Wait until the pointer actually moves >= 3px before expanding the
-    // full-viewport drag backdrop so ordinary clicks on the header never
-    // risk leaving the overlay blocking page interaction.
-    dragRef.current = {
-      mode,
-      sx: payload.x,
-      sy: payload.y,
-      x0: g.x,
-      y0: g.y,
-      w0: g.w,
-      h0: g.h,
-      active: false,
-      startedAt: Date.now(),
-    };
+  const resizeStart = (payload: { x: number; y: number }) => {
+    if (!windowId || typeof payload?.x !== "number") return;
+    resizeRef.current = { sx: payload.x, w0: sidebarWidthRef.current, side: sidebarSide };
+    setResizing(true);
   };
-  const dragMove = (payload: { x: number; y: number }) => {
-    const drag = dragRef.current;
-    if (!drag) return;
-    if (typeof payload?.x !== "number" || typeof payload?.y !== "number") return;
+  const resizeMove = (payload: { x: number; y: number }) => {
+    const drag = resizeRef.current;
+    if (!drag || typeof payload?.x !== "number") return;
     const dx = payload.x - drag.sx;
-    const dy = payload.y - drag.sy;
-    if (!drag.active) {
-      if (Math.abs(dx) < 3 && Math.abs(dy) < 3) return;
-      drag.active = true;
-      setDragging(true);
-    }
-    const cur = geomRef.current;
-    const next =
-      drag.mode === "move"
-        ? {
-            ...cur,
-            x: Math.min(2400, Math.max(0, Math.round(drag.x0 + dx))),
-            y: Math.min(1400, Math.max(0, Math.round(drag.y0 + dy))),
-          }
-        : {
-            ...cur,
-            w: Math.min(720, Math.max(300, Math.round(drag.w0 + dx))),
-            h: Math.min(1000, Math.max(320, Math.round(drag.h0 + dy))),
-          };
-    if (next.x === cur.x && next.y === cur.y && next.w === cur.w && next.h === cur.h) return;
-    setGeom(next);
+    const raw = drag.side === "right" ? drag.w0 - dx : drag.w0 + dx;
+    const next = Math.min(640, Math.max(280, Math.round(raw)));
+    if (next === sidebarWidthRef.current) return;
+    setSidebarWidth(next);
   };
-  const dragEnd = () => {
-    const wasActive = dragRef.current?.active === true || dragging;
-    dragRef.current = null;
-    if (!wasActive) return;
-    setDragging(false);
-    void engine.setPopGeom(geomRef.current);
+  const resizeEnd = () => {
+    if (!resizeRef.current && !resizing) return;
+    resizeRef.current = null;
+    setResizing(false);
+    void engine.setSidebarWidth(sidebarWidthRef.current);
   };
 
   const header = (
@@ -586,10 +519,7 @@ export default function BoostsPanel(
       <LiquidGlass radius={0} />
       <div class="relative flex flex-col gap-1 px-3 py-1.5 border-b border-border">
         <div class="flex flex-row items-center gap-1.5">
-          <div
-            class={`flex-1 min-w-0 ${popped ? (dragging ? "cursor-grabbing" : "cursor-grab") : ""}`}
-            onMouseDown={dragStart("move")}
-          >
+          <div class="flex-1 min-w-0">
             <div class="truncate text-sm font-semibold">Boosts</div>
             <div class="text-xs text-muted truncate">
               {`${tabHost ? `for ${tabHost}` : "site styles"} · ${onCount} on`}
@@ -607,12 +537,18 @@ export default function BoostsPanel(
               }}
             />
           </div>
-          {popped ? (
-            <Btn label="Dock" quiet onClick={() => { void engine.dockBack(windowId).then(() => say("Docked to this window.")); }} />
-          ) : (
-            <Btn label="Pop out" quiet onClick={() => { void engine.popOut(windowId).then((ok) => { if (!ok) say("Pop-out failed — the overlay slot refused the panel.", "error"); }); }} />
-          )}
-          <Btn label="Close" quiet onClick={() => void (popped ? engine.closePopped(windowId) : engine.closePanel(windowId))} />
+          {windowId ? (
+            <Btn
+              label={sidebarSide === "right" ? "Left" : "Right"}
+              quiet
+              onClick={() => {
+                const next = sidebarSide === "right" ? "left" : "right";
+                setSidebarSideState(next);
+                void engine.setSidebarSide(next);
+              }}
+            />
+          ) : null}
+          <Btn label="Close" quiet onClick={() => void engine.closePanel(windowId)} />
         </div>
         {status.text ? (
           <div class="flex flex-row items-center gap-2">
@@ -1417,52 +1353,38 @@ export default function BoostsPanel(
       />
     ) : null;
 
-  if (popped) {
-    const box = `left-[${Math.round(geom.x)}px] top-[${Math.round(geom.y)}px] w-[${Math.round(geom.w)}px] h-[${Math.round(geom.h)}px]`;
-    return (
+  if (windowId) {
+    const splitter = (
       <div
-        class={dragging ? "absolute inset-0 bg-black/1" : `absolute ${box}`}
-        onMouseDown={() => {
-          // Recovery guard: if mouseUp was ever dropped (e.g. released outside
-          // the window), a click on the backdrop immediately releases the drag.
-          if (dragging && (!dragRef.current || Date.now() - dragRef.current.startedAt > 120)) {
-            dragEnd();
-          }
-        }}
-        onMouseMove={dragMove}
-        onMouseUp={dragEnd}
-        onKeyDown={(payload) => {
-          if (dragging && payload.key === "escape") dragEnd();
-        }}
+        class={`w-1.5 shrink-0 h-full cursor-ew-resize hover:bg-accent ${resizing ? "bg-accent" : "bg-border"}`}
+        onMouseDown={resizeStart}
+      />
+    );
+    const sidebar = (
+      <div
+        class={`w-[${Math.round(sidebarWidth)}px] shrink-0 h-full bg-background text-foreground flex flex-col overflow-hidden`}
       >
-        <div
-          class={`absolute flex flex-col ${dragging ? box : "inset-0"} rounded-2xl border border-border bg-surface shadow-lg overflow-hidden`}
-        >
-          {header}
-          {body}
-          {modal}
-          <div
-            class={`absolute bottom-0 right-0 size-6 ${dragging ? "cursor-grabbing" : "cursor-grab"} flex flex-row items-end justify-end bg-surface border-t border-l border-accent rounded-tl-lg`}
-            onMouseDown={dragStart("resize")}
-          >
-            <div class="text-xs text-accent pr-0.5">◢</div>
-          </div>
-        </div>
+        {header}
+        {body}
+        {modal}
       </div>
     );
-  }
-
-  if (windowId) {
     return (
-      <div class="flex flex-row size-full">
+      <div
+        class="relative flex flex-row size-full"
+        onMouseMove={resizeMove}
+        onMouseUp={resizeEnd}
+        onKeyDown={(payload) => {
+          if (resizing && payload.key === "escape") resizeEnd();
+        }}
+      >
+        {sidebarSide === "left" ? sidebar : null}
+        {sidebarSide === "left" ? splitter : null}
         <div class="flex-1 min-w-0 h-full">
           <NativeSlot />
         </div>
-        <div class="w-[340px] shrink-0 h-full border-l border-border bg-background text-foreground flex flex-col">
-          {header}
-          {body}
-          {modal}
-        </div>
+        {sidebarSide === "right" ? splitter : null}
+        {sidebarSide === "right" ? sidebar : null}
       </div>
     );
   }

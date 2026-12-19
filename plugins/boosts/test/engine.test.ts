@@ -505,3 +505,22 @@ test("watch mode registers subfolder watches and toggles cleanly", async () => {
   assert.ok(paths().includes("/cfg/boosts"));
   assert.ok(paths().includes(`/cfg/boosts/${boost.id}`));
 });
+
+test("sidebar width and side persist and clamp cleanly", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  assert.equal(engine.sidebarWidth(), 340);
+  assert.equal(engine.sidebarSide(), "right");
+
+  await engine.setSidebarWidth(480);
+  await engine.setSidebarSide("left");
+  assert.equal(engine.sidebarWidth(), 480);
+  assert.equal(engine.sidebarSide(), "left");
+
+  // Clamps out-of-range widths.
+  await engine.setSidebarWidth(9999);
+  assert.equal(engine.sidebarWidth(), 640);
+  await engine.setSidebarWidth(100);
+  assert.equal(engine.sidebarWidth(), 280);
+});

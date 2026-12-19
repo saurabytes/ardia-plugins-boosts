@@ -95,6 +95,8 @@ export interface Settings {
   dir?: string;
   allOff?: boolean;
   watchMode?: boolean;
+  sidebarWidth?: number;
+  sidebarSide?: "left" | "right";
   popGeom?: { x: number; y: number; w: number; h: number };
 }
 
@@ -828,6 +830,27 @@ export function createEngine(host: Host) {
     applyAll();
   }
 
+  function sidebarWidth(): number {
+    const raw = settings.sidebarWidth;
+    if (typeof raw !== "number" || !Number.isFinite(raw)) return 340;
+    return Math.min(640, Math.max(280, Math.round(raw)));
+  }
+
+  async function setSidebarWidth(width: number): Promise<void> {
+    const clean = Math.min(640, Math.max(280, Math.round(Number.isFinite(width) ? width : 340)));
+    settings = { ...settings, sidebarWidth: clean };
+    await host.storageSet(SETTINGS_KEY, settings);
+  }
+
+  function sidebarSide(): "left" | "right" {
+    return settings.sidebarSide === "left" ? "left" : "right";
+  }
+
+  async function setSidebarSide(side: "left" | "right"): Promise<void> {
+    settings = { ...settings, sidebarSide: side === "left" ? "left" : "right" };
+    await host.storageSet(SETTINGS_KEY, settings);
+  }
+
   async function setPopGeom(popGeom: { x: number; y: number; w: number; h: number }): Promise<void> {
     const clean = {
       x: Math.min(2400, Math.max(0, Math.round(Number.isFinite(popGeom.x) ? popGeom.x : 12))),
@@ -1073,6 +1096,10 @@ export function createEngine(host: Host) {
     newBoostForUrl,
     toggleForUrl,
     setAllOff,
+    sidebarWidth,
+    setSidebarWidth,
+    sidebarSide,
+    setSidebarSide,
     setPopGeom,
     watchMode: isWatchMode,
     setWatchMode,
