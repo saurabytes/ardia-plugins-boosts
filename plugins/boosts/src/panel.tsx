@@ -5,7 +5,7 @@
 // external file edits flow back in through the folder watch + a poll.
 
 import type { ViewContext } from "ardia/ui";
-import { Favicon, LiquidGlass, Modal, TextInput } from "ardia/widgets";
+import { Favicon, LiquidGlass, Modal, NativeSlot, TextInput } from "ardia/widgets";
 import { active, activeChanged, list, updated } from "ardia/tabs";
 import { message } from "ardia/extensions";
 import { readText, writeText } from "ardia/clipboard";
@@ -36,7 +36,7 @@ import {
 import { engine, realHost } from "./instance.ts";
 import { TOPIC_PICK_DONE, TOPIC_PICKED } from "./picker.ts";
 
-type TabLike = { id: string; url: string; title: string; favicon?: string | null; loading?: boolean };
+type TabLike = { id: string; windowId?: string; url: string; title: string; favicon?: string | null; loading?: boolean; active?: boolean; lastActiveAt?: number };
 type Status = { text: string; kind: "ok" | "error" | "info" };
 
 function errorText(error: unknown): string {
@@ -162,22 +162,54 @@ function Card(props: { children?: unknown }) {
   return <div class="flex flex-col gap-3 w-full rounded-xl border border-border bg-surface px-3 py-3">{props.children as never}</div>;
 }
 
+function Disclosure(props: { title: string; hint?: string; open: boolean; onToggle: () => void; children?: unknown }) {
+  return (
+    <div class="flex flex-col gap-2 w-full">
+      <div class="flex flex-row items-center gap-2 cursor-pointer" onClick={props.onToggle}>
+        <div class="text-xs text-muted w-3">{props.open ? "▾" : "▸"}</div>
+        <div class="flex-1 min-w-0">
+          <SubHeader title={props.title} hint={props.hint} />
+        </div>
+      </div>
+      {props.open ? <div class="flex flex-col gap-2 w-full">{props.children as never}</div> : null}
+    </div>
+  );
+}
+
 // ---------- panel ----------
 
-export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext<{ popped?: boolean }>) {
+const DEFAULT_GEOM = { x: 12, y: 12, w: 384, h: 600 };
+
+export default function BoostsPanel(
+  props: { windowId?: string; popped?: boolean },
+  cx: ViewContext<{ windowId?: string; popped?: boolean }>,
+) {
+  const windowId = typeof props.windowId === "string" && props.windowId ? props.windowId : undefined;
   const popped = props.popped === true;
   const [boosts, setBoosts] = cx.useState<Boost[]>([]);
-  // The open page: Ardia's active-tab call first; if it comes back empty
-  // (mid-navigation, focus quirks), fall back to the tab list, preferring
-  // tabs flagged active and then the most recently used one.
+  // The open page: when mounted for a specific window, follow that window's
+  // own active tab so multiple windows can inspect different websites at once.
   const diagRef = cx.useRef<{ activeUrl: string; tabs: number }>({ activeUrl: "", tabs: -1 });
   const detectTab = (): TabLike | null => {
+    const all = ((list() as TabLike[]) ?? []).filter((entry) => entry && entry.url);
+    if (windowId && windowId !== "__default__") {
+      const inWindow = all.filter((entry) => entry.windowId === windowId);
+      const activeInWindow = inWindow.find((entry) => entry.active);
+      if (activeInWindow) {
+        diagRef.current = { activeUrl: activeInWindow.url ?? "", tabs: -1 };
+        return activeInWindow;
+      }
+      if (inWindow.length > 0) {
+        inWindow.sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0));
+        diagRef.current = { activeUrl: inWindow[0].url ?? "", tabs: -1 };
+        return inWindow[0];
+      }
+    }
     const direct = active() as TabLike | null;
-    if (direct) {
+    if (direct && (!windowId || windowId === "__default__" || direct.windowId === windowId)) {
       diagRef.current = { activeUrl: direct.url ?? "", tabs: -1 };
       return direct;
     }
-    const all = ((list() as (TabLike & { active?: boolean; lastActiveAt?: number })[]) ?? []).filter((entry) => entry && entry.url);
     diagRef.current = { activeUrl: "", tabs: all.length };
     const actives = all.filter((entry) => entry.active);
     const pool = actives.length > 0 ? actives : all;
@@ -199,26 +231,80 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
   const [hexDraft, setHexDraft] = cx.useState<string>("");
   const [declDraft, setDeclDraft] = cx.useState<string>("");
   const [dirDraft, setDirDraft] = cx.useState<string>("");
-  const [listOpen, setListOpen] = cx.useState<boolean>(true);
-  const [geom, setGeom] = cx.useState<{ x: number; y: number; w: number; h: number }>(
-    () => engine.settings().popGeom ?? { x: 12, y: 12, w: 384, h: 600 },
-  );
-  const dragRef = cx.useRef<{ mode: "move" | "resize"; sx: number; sy: number; x0: number; y0: number; w0: number; h0: number } | null>(null);
+  const [listOpen, setListOpen] = cx.useState<boolean>(false);
+  const [editorOpen, setEditorOpen] = cx.useState<boolean>(false);
+  const [openSection, setOpenSection] = cx.useState<"color" | "type" | "zap" | "rules" | "css" | "js" | "none">("color");
+  const [sidebarWidth, setSidebarWidthState] = cx.useState<number>(() => engine.sidebarWidth());
+  const sidebarWidthRef = cx.useRef<number>(sidebarWidth);
+  const setSidebarWidth = (next: number) => {
+    sidebarWidthRef.current = next;
+    setSidebarWidthState(next);
+  };
+  const [sidebarSide, setSidebarSideState] = cx.useState<"left" | "right">(() => engine.sidebarSide());
+  const resizeRef = cx.useRef<{ sx: number; w0: number; side: "left" | "right"; startedAt: number } | null>(null);
+  const [resizing, setResizing] = cx.useState<boolean>(false);
+  const initGeom = (): { x: number; y: number; w: number; h: number } => {
+    const saved = engine.settings().popGeom;
+    if (
+      saved &&
+      Number.isFinite(saved.x) &&
+      Number.isFinite(saved.y) &&
+      Number.isFinite(saved.w) &&
+      Number.isFinite(saved.h) &&
+      saved.x >= 0 &&
+      saved.x <= 1200 &&
+      saved.y >= 0 &&
+      saved.y <= 700
+    ) {
+      return {
+        x: Math.round(saved.x),
+        y: Math.round(saved.y),
+        w: Math.min(720, Math.max(300, Math.round(saved.w))),
+        h: Math.min(1000, Math.max(320, Math.round(saved.h))),
+      };
+    }
+    return { ...DEFAULT_GEOM };
+  };
+  const [geom, setGeomState] = cx.useState<{ x: number; y: number; w: number; h: number }>(initGeom);
+  const geomRef = cx.useRef<{ x: number; y: number; w: number; h: number }>(geom);
+  const setGeom = (next: { x: number; y: number; w: number; h: number }) => {
+    geomRef.current = next;
+    setGeomState(next);
+  };
+  const dragRef = cx.useRef<{
+    mode: "move" | "resize" | "resize-e" | "resize-s";
+    sx: number;
+    sy: number;
+    x0: number;
+    y0: number;
+    w0: number;
+    h0: number;
+    active: boolean;
+    startedAt: number;
+  } | null>(null);
   const [dragging, setDragging] = cx.useState<boolean>(false);
   const wired = cx.useRef<boolean>(false);
   const wiringGen = cx.useRef<number>(0);
   const lastTick = cx.useRef<number>(0);
   const intervalId = cx.useRef<ReturnType<typeof setInterval> | null>(null);
+  const watchIntervalId = cx.useRef<ReturnType<typeof setInterval> | null>(null);
   const statusTimer = cx.useRef<ReturnType<typeof setTimeout> | null>(null);
   const boostsJson = cx.useRef<string>("");
   const selectedRef = cx.useRef<string>("");
+  const watchedIdRef = cx.useRef<string | null>(null);
+  const lastLiveAtRef = cx.useRef<number>(0);
+  const watchBusyRef = cx.useRef<boolean>(false);
   const autoKeyRef = cx.useRef<string>("");
+  const [watchMode, setWatchModeState] = cx.useState<boolean>(() => engine.watchMode());
 
   const selected = boosts.find((boost) => boost.id === selectedId) ?? null;
   const tabHost = tab && isWebUrl(tab.url) ? hostOf(tab.url) : "";
   const siteBoosts = tab && isWebUrl(tab.url) ? boostsForUrl(boosts, tab.url) : [];
+  const activeWatchBoost = siteBoosts[0] ?? selected ?? null;
   const allOff = engine.settings().allOff === true;
   const onCount = boosts.filter((boost) => boost.enabled).length;
+  watchedIdRef.current = activeWatchBoost?.id ?? null;
+  engine.setWatchedBoost(watchMode ? watchedIdRef.current : null, windowId);
 
   const say = (text: string, kind: Status["kind"] = "ok") => {
     setStatus({ text, kind });
@@ -245,6 +331,8 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
     setBoosts(list);
     const currentTab = detectTab();
     setTab(currentTab);
+    const pending = engine.pendingPick();
+    setPicking(pending ? pending.mode : null);
     if (!keepSelection || !list.some((boost) => boost.id === selectedRef.current)) {
       const primary = currentTab && isWebUrl(currentTab.url) ? primaryBoostForUrl(list, currentTab.url) : null;
       selectBoost(primary ?? list[0] ?? null);
@@ -275,6 +363,20 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
     void commit({ ...selected, rules }, success);
   };
 
+  const announceLiveUpdate = () => {
+    const live = engine.lastLiveUpdate();
+    if (!live || live.at <= lastLiveAtRef.current) return;
+    lastLiveAtRef.current = live.at;
+    const filesLabel = live.files.length > 0 ? live.files.join(", ") : "styles.css";
+    if (live.kind === "js") {
+      say(`${live.boostName}: script.js changed — reload tab to run it.`, "info");
+    } else if (live.kind === "both") {
+      say(`${live.boostName}: ${filesLabel} updated live · reload tab for script.js.`, "info");
+    } else {
+      say(`Live updated ${live.boostName} (${filesLabel}).`);
+    }
+  };
+
   // Wiring: subscriptions + poll. A dock close/reopen cycle can leave a
   // previous wiring dead while the view instance survives, so wiring is
   // re-established whenever the poll tick goes stale. Handlers from older
@@ -286,13 +388,18 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
     wiringGen.current += 1;
     const gen = wiringGen.current;
     if (intervalId.current) clearInterval(intervalId.current);
+    if (watchIntervalId.current) clearInterval(watchIntervalId.current);
     void engine
       .refresh()
-      .then((list) => refreshList(list, false))
+      .then((list) => {
+        setWatchModeState(engine.watchMode());
+        refreshList(list, false);
+      })
       .catch((error) => say(errorText(error), "error"));
     setDirDraft(engine.dir());
-    activeChanged.on((next: TabLike | null) => {
+    activeChanged.on(() => {
       if (gen !== wiringGen.current) return;
+      const next = detectTab();
       setTab(next);
       if (next && isWebUrl(next.url)) {
         const primary = primaryBoostForUrl(engine.list(), next.url);
@@ -313,8 +420,12 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
             setPicking(null);
             const boost = engine.get(selectedRef.current);
             if (boost && boost.rules.length > 0) setSelectedRule(boost.rules.length - 1);
+            setEditorOpen(true);
+            setOpenSection("rules");
             say(payload.mode === "copy" ? "Styles copied into a new rule — tweak the declarations to override." : "Rule added — add declarations below to style it.");
           } else {
+            setEditorOpen(true);
+            setOpenSection("zap");
             say("Element hidden. Click more, or Done in the page bar.");
           }
         });
@@ -324,11 +435,37 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
         void engine.refresh().then((list) => refreshList(list));
       }
     });
+    // Fast targeted watch tick while the panel is open: checks only the
+    // active site's boost folder every 350ms so styles.css edits apply live
+    // without a page reload even if an editor uses atomic temp-file saves.
+    watchIntervalId.current = setInterval(() => {
+      if (gen !== wiringGen.current) return;
+      if (!engine.watchMode() || watchBusyRef.current) return;
+      const targetId = watchedIdRef.current;
+      if (!targetId) return;
+      watchBusyRef.current = true;
+      void engine
+        .syncBoost(targetId)
+        .then((res) => {
+          if (res.changed) {
+            refreshList(engine.list());
+          }
+          announceLiveUpdate();
+        })
+        .catch(() => {
+          // Folder may have been removed; the 2s full refresh reconciles it.
+        })
+        .finally(() => {
+          watchBusyRef.current = false;
+        });
+    }, 350);
     intervalId.current = setInterval(() => {
       if (gen !== wiringGen.current) return;
       lastTick.current = Date.now();
-      void engine.refresh().then((list) => {
+      const runner = engine.watchMode() ? engine.refresh() : Promise.resolve(engine.list());
+      void runner.then((list) => {
         if (JSON.stringify(list) !== boostsJson.current) refreshList(list);
+        announceLiveUpdate();
         const currentTab = detectTab();
         setTab((previous) => (previous?.url === currentTab?.url && previous?.id === currentTab?.id ? previous : currentTab));
         const nextDiag =
@@ -361,11 +498,12 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
     }
   }
 
-  const beginPick = async (mode: "zap" | "style" | "copy") => {
-    if (!selected) return;
+  const beginPick = async (mode: "zap" | "style" | "copy", target?: Boost | null) => {
+    const boost = target ?? selected;
+    if (!boost) return;
     try {
       setPicking(mode);
-      await engine.startPick(selected.id, mode);
+      await engine.startPick(boost.id, mode, windowId);
       say(mode === "zap" ? "Reloading the tab — click elements to hide them." : mode === "copy" ? "Reloading the tab — click an element to copy its styles." : "Reloading the tab — click an element to style it.", "info");
     } catch (error) {
       setPicking(null);
@@ -398,79 +536,158 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
     ...(boost.rules.length > 0 ? [`${boost.rules.length} rule${boost.rules.length === 1 ? "" : "s"}`] : []),
   ];
 
-  const dragStart = (mode: "move" | "resize") => (payload: { x: number; y: number }) => {
-    if (!popped) return;
-    dragRef.current = { mode, sx: payload.x, sy: payload.y, x0: geom.x, y0: geom.y, w0: geom.w, h0: geom.h };
-    setDragging(true);
+  const resizeStart = (payload: { x: number; y: number }) => {
+    if (!windowId || popped || typeof payload?.x !== "number") return;
+    resizeRef.current = { sx: payload.x, w0: sidebarWidthRef.current, side: sidebarSide, startedAt: Date.now() };
+    setResizing(true);
   };
-  const dragMove = (payload: { x: number; y: number }) => {
+  const resizeMove = (payload: { x: number; y: number; buttons?: number }) => {
+    const drag = resizeRef.current;
+    if (!drag || typeof payload?.x !== "number") return;
+    if (typeof payload.buttons === "number" && payload.buttons === 0) {
+      resizeEnd();
+      return;
+    }
+    const dx = payload.x - drag.sx;
+    const raw = drag.side === "right" ? drag.w0 - dx : drag.w0 + dx;
+    const next = Math.min(640, Math.max(280, Math.round(raw)));
+    if (next === sidebarWidthRef.current) return;
+    setSidebarWidth(next);
+  };
+  const resizeEnd = () => {
+    if (!resizeRef.current && !resizing) return;
+    resizeRef.current = null;
+    setResizing(false);
+    void engine.setSidebarWidth(sidebarWidthRef.current);
+  };
+
+  const dragStart =
+    (mode: "move" | "resize" | "resize-e" | "resize-s") =>
+    (payload: { x: number; y: number }) => {
+      if (!popped || typeof payload?.x !== "number" || typeof payload?.y !== "number") return;
+      const g = geomRef.current;
+      const immediate = mode !== "move";
+      dragRef.current = {
+        mode,
+        sx: payload.x,
+        sy: payload.y,
+        x0: g.x,
+        y0: g.y,
+        w0: g.w,
+        h0: g.h,
+        active: immediate,
+        startedAt: Date.now(),
+      };
+      if (immediate) setDragging(true);
+    };
+  const dragMove = (payload: { x: number; y: number; buttons?: number }) => {
     const drag = dragRef.current;
-    if (!drag) return;
+    if (!drag || typeof payload?.x !== "number" || typeof payload?.y !== "number") return;
+    if (typeof payload.buttons === "number" && payload.buttons === 0) {
+      dragEnd();
+      return;
+    }
     const dx = payload.x - drag.sx;
     const dy = payload.y - drag.sy;
-    if (drag.mode === "move") {
-      setGeom({ ...geom, x: Math.max(0, drag.x0 + dx), y: Math.max(0, drag.y0 + dy) });
-    } else {
-      setGeom({
-        ...geom,
-        w: Math.min(720, Math.max(300, drag.w0 + dx)),
-        h: Math.min(1000, Math.max(320, drag.h0 + dy)),
-      });
+    if (!drag.active) {
+      if (Math.abs(dx) < 3 && Math.abs(dy) < 3) return;
+      drag.active = true;
+      setDragging(true);
     }
+    let next = geomRef.current;
+    if (drag.mode === "move") {
+      next = {
+        x: Math.max(0, Math.min(2000, Math.round(drag.x0 + dx))),
+        y: Math.max(0, Math.min(1200, Math.round(drag.y0 + dy))),
+        w: drag.w0,
+        h: drag.h0,
+      };
+    } else if (drag.mode === "resize") {
+      next = {
+        x: drag.x0,
+        y: drag.y0,
+        w: Math.max(300, Math.min(720, Math.round(drag.w0 + dx))),
+        h: Math.max(320, Math.min(1000, Math.round(drag.h0 + dy))),
+      };
+    } else if (drag.mode === "resize-e") {
+      next = {
+        x: drag.x0,
+        y: drag.y0,
+        w: Math.max(300, Math.min(720, Math.round(drag.w0 + dx))),
+        h: drag.h0,
+      };
+    } else {
+      next = {
+        x: drag.x0,
+        y: drag.y0,
+        w: drag.w0,
+        h: Math.max(320, Math.min(1000, Math.round(drag.h0 + dy))),
+      };
+    }
+    if (
+      next.x === geomRef.current.x &&
+      next.y === geomRef.current.y &&
+      next.w === geomRef.current.w &&
+      next.h === geomRef.current.h
+    ) {
+      return;
+    }
+    setGeom(next);
   };
   const dragEnd = () => {
-    if (!dragRef.current) return;
+    const active = dragRef.current?.active === true;
+    if (!dragRef.current && !dragging) return;
     dragRef.current = null;
     setDragging(false);
-    void engine.setPopGeom(geom);
+    if (active) void engine.setPopGeom(geomRef.current);
   };
 
   const header = (
     <div class="relative shrink-0">
       <LiquidGlass radius={0} />
-      <div class="relative flex flex-col gap-1.5 px-3 py-1.5 border-b border-border">
-        <div class="flex flex-row items-center gap-2">
-          <div class="flex-1 min-w-0" onMouseDown={dragStart("move")}>
-            <div class={`truncate text-sm font-semibold ${popped ? "cursor-move" : ""}`}>
-              {`Boosts · ${onCount} on · ${boosts.length} boosts`}
+      <div class="relative flex flex-col gap-1 px-3 py-1.5 border-b border-border">
+        <div class="flex flex-row items-center gap-1.5">
+          <div
+            class={`flex-1 min-w-0 ${popped ? (dragging ? "cursor-grabbing" : "cursor-grab") : ""}`}
+            onMouseDown={popped ? dragStart("move") : undefined}
+          >
+            <div class="truncate text-sm font-semibold">Boosts</div>
+            <div class="text-xs text-muted truncate">
+              {`${tabHost ? `for ${tabHost}` : "site styles"} · ${onCount} on`}
             </div>
           </div>
-          {popped ? (
-            <Btn
-              label="Dock"
+          <div class="flex flex-row items-center gap-1 shrink-0">
+            <div class="text-xs text-muted whitespace-nowrap">All off</div>
+            <Switch
+              on={allOff}
               onClick={() => {
-                void engine.dockBack().then(() => say("Docked."));
-              }}
-            />
-          ) : (
-            <Btn
-              label="Pop out"
-              onClick={() => {
-                void engine.popOut().then((ok) => {
-                  if (!ok) say("Pop-out failed — the overlay slot refused the panel.", "error");
+                void engine.setAllOff(!allOff).then(() => {
+                  refreshList(engine.list());
+                  say(allOff ? "Boosts are back on." : "All Boosts are off. Nothing is injected.");
                 });
               }}
             />
-          )}
-          {popped ? (
-            <Btn label="Close" onClick={() => void engine.closePopped()} />
-          ) : (
-            <Btn label="Close" onClick={() => void engine.closePanel()} />
-          )}
-        </div>
-        <div class="flex flex-row items-center gap-2">
-          <div class="flex-1 min-w-0">
-            <TextInput value={search} placeholder="Search boosts…" onChange={(value: string) => setSearch(value)} />
           </div>
-          <div class="text-xs text-muted whitespace-nowrap">All off</div>
-          <Switch
-            on={allOff}
-            onClick={() => {
-              void engine.setAllOff(!allOff).then(() => {
-                refreshList(engine.list());
-                say(allOff ? "Boosts are back on." : "All Boosts are off. Nothing is injected.");
-              });
-            }}
+          {popped ? (
+            <Btn label="Dock" quiet onClick={() => void engine.dockBack(windowId)} />
+          ) : windowId ? (
+            <div class="flex flex-row items-center gap-1 shrink-0">
+              <Btn
+                label={sidebarSide === "right" ? "Left" : "Right"}
+                quiet
+                onClick={() => {
+                  const next = sidebarSide === "right" ? "left" : "right";
+                  setSidebarSideState(next);
+                  void engine.setSidebarSide(next);
+                }}
+              />
+              <Btn label="Pop out" quiet onClick={() => void engine.popOut(windowId)} />
+            </div>
+          ) : null}
+          <Btn
+            label="Close"
+            quiet
+            onClick={() => void (popped ? engine.closePopped(windowId) : engine.closePanel(windowId))}
           />
         </div>
         {status.text ? (
@@ -493,8 +710,28 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
               <Favicon url={tab.url} favicon={tab.favicon ?? undefined} size={18} />
               <div class="flex flex-col flex-1 min-w-0">
                 <div class="text-sm font-medium truncate">{tabHost}</div>
-                <div class="text-xs text-muted truncate">{tab.title || tab.url}</div>
+                <div class="text-xs text-muted truncate">
+                  {siteBoosts.length > 0
+                    ? `${siteBoosts.filter((b) => b.enabled && !allOff).length} active · ${siteBoosts.length} total`
+                    : tab.title || tab.url}
+                </div>
               </div>
+              <Btn
+                label={siteBoosts.length === 0 ? "Boost this site" : "New boost"}
+                primary={siteBoosts.length === 0}
+                onClick={() => {
+                  void engine
+                    .newBoostForUrl(tab.url)
+                    .then((boost) => {
+                      refreshList(engine.list(), false);
+                      selectBoost(boost);
+                      setEditorOpen(true);
+                      setOpenSection("color");
+                      say(`Boost created for ${tabHost}. Pick a tint, zap, or write CSS.`);
+                    })
+                    .catch((error) => say(errorText(error), "error"));
+                }}
+              />
             </div>
           ) : (
             <div class="flex flex-col gap-1 w-full">
@@ -503,36 +740,23 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
             </div>
           )}
           {siteBoosts.length === 0 && tab && isWebUrl(tab.url) ? (
-            <div class="flex flex-col gap-2 w-full">
-              <div class="text-xs text-muted truncate">{`No boost matches this page yet · ${tab.url}`}</div>
-              <Btn
-              label="Boost this site"
-              primary
-              onClick={() => {
-                void engine
-                  .newBoostForUrl(tab.url)
-                  .then((boost) => {
-                    refreshList(engine.list(), false);
-                    selectBoost(boost);
-                    say(`Boost created for ${tabHost}. Pick a tint, zap, or write CSS.`);
-                  })
-                  .catch((error) => say(errorText(error), "error"));
-              }}
-              />
-            </div>
+            <div class="text-xs text-muted w-full">No boost matches this page yet. Create one to start styling this site.</div>
           ) : null}
           {siteBoosts.map((boost) => (
             <div key={boost.id} class="flex flex-row items-center gap-2">
               <div class={`size-2 rounded-full shrink-0 ${boost.enabled && !allOff ? "bg-success" : "bg-muted"}`} />
               <div class="flex flex-col flex-1 min-w-0">
                 <div class="text-xs font-medium truncate">{boost.name}</div>
-                <div class="text-xs text-muted truncate">{boost.enabled ? "Active on this site" : "Off"}</div>
+                <div class="text-xs text-muted truncate">
+                  {`${boost.enabled ? "Active" : "Off"}${boost.matches[0] ? ` · ${boost.matches[0]}` : ""}`}
+                </div>
               </div>
               <Btn
-                label="Edit"
-                quiet
+                label={selectedId === boost.id && editorOpen ? "Close editor" : "Edit"}
+                active={selectedId === boost.id && editorOpen}
                 onClick={() => {
                   selectBoost(boost);
+                  setEditorOpen(!(selectedId === boost.id && editorOpen));
                   setListOpen(false);
                 }}
               />
@@ -542,14 +766,150 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
               />
             </div>
           ))}
+          {siteBoosts.length > 0 ? (
+            <div class="flex flex-col gap-2 w-full">
+              <div class="flex flex-row items-center gap-1.5">
+                <div class="text-xs text-muted whitespace-nowrap">Look</div>
+                <div class="flex flex-row flex-wrap gap-1 items-center flex-1 min-w-0">
+                  {TINTS.filter((t) => [null, "#f7f1e3", "#e6eefc", "#fbe7ec", "#14181d", "#101a2e"].includes(t.color)).map((tint) =>
+                    tint.color === null ? (
+                      <div
+                        key={tint.label}
+                        class={`size-6 rounded-full cursor-pointer border-2 flex flex-row items-center justify-center ${
+                          (siteBoosts[0]?.tint ?? null) === null ? "border-accent" : "border-transparent"
+                        }`}
+                        onClick={() => {
+                          const target = siteBoosts[0];
+                          if (!target) return;
+                          selectBoost(target);
+                          void commit({ ...target, tint: null }, "Tint cleared.");
+                        }}
+                      >
+                        <div class="size-4 rounded-full border border-border bg-surface flex flex-row items-center justify-center">
+                          <div class="text-[10px] text-muted">∅</div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div
+                        key={tint.label}
+                        class={`size-6 rounded-full cursor-pointer border-2 flex flex-row items-center justify-center ${
+                          siteBoosts[0]?.tint === tint.color ? "border-accent" : "border-transparent"
+                        }`}
+                        onClick={() => {
+                          const target = siteBoosts[0];
+                          if (!target) return;
+                          selectBoost(target);
+                          void commit({ ...target, tint: tint.color, autoText: true }, "Tint applied.");
+                        }}
+                      >
+                        <div class={`size-4 rounded-full border border-border bg-[${tint.color}]`} />
+                      </div>
+                    ),
+                  )}
+                </div>
+                <Btn
+                  label="Shuffle"
+                  quiet
+                  onClick={() => {
+                    const target = siteBoosts[0];
+                    if (!target) return;
+                    selectBoost(target);
+                    void commit(shuffleBoost(target, Math.random), "Shuffled tint and font.");
+                  }}
+                />
+              </div>
+              <div class="flex flex-row flex-wrap gap-1.5">
+                <Btn
+                  label="Zap element"
+                  onClick={() => {
+                    const target = siteBoosts[0];
+                    if (!target) return;
+                    selectBoost(target);
+                    setOpenSection("zap");
+                    void beginPick("zap", target);
+                  }}
+                />
+                <Btn
+                  label="Style element"
+                  onClick={() => {
+                    const target = siteBoosts[0];
+                    if (!target) return;
+                    selectBoost(target);
+                    setOpenSection("rules");
+                    void beginPick("style", target);
+                  }}
+                />
+                <Btn
+                  label="Edit CSS"
+                  onClick={() => {
+                    const target = siteBoosts[0];
+                    if (!target) return;
+                    selectBoost(target);
+                    void realHost
+                      .openPath(`${engine.boostDir(target.id)}/styles.css`)
+                      .then(() => {
+                        say(
+                          watchMode
+                            ? `Watching ${target.name}/styles.css — saves update live without reload.`
+                            : `Opened ${target.name}/styles.css — turn on Live watch or click Apply file.`,
+                          "info",
+                        );
+                      })
+                      .catch((error) => say(errorText(error), "error"));
+                  }}
+                />
+              </div>
+              <div class="flex flex-row items-center gap-2 pt-0.5">
+                <div class={`size-2 rounded-full shrink-0 ${watchMode && siteBoosts[0].enabled && !allOff ? "bg-success" : "bg-muted"}`} />
+                <div class="flex-1 min-w-0">
+                  <div class="text-xs text-muted truncate">
+                    {watchMode ? "Live watch · styles.css & boost.json update live" : "Live watch paused · edits won't auto-apply"}
+                  </div>
+                </div>
+                <Switch
+                  on={watchMode}
+                  onClick={() => {
+                    const next = !watchMode;
+                    setWatchModeState(next);
+                    void engine.setWatchMode(next).then(() => {
+                      say(next ? "Live watch on — CSS edits update this page without reload." : "Live watch paused.");
+                    });
+                  }}
+                />
+              </div>
+            </div>
+          ) : null}
         </Card>
       </div>
 
-      {selected ? (
+      {selected && !editorOpen && !siteBoosts.some((b) => b.id === selected.id) ? (
         <div class="flex flex-col gap-2 w-full">
-          <SectionTitle title="Edit boost" hint={selected.enabled ? "changes apply live" : "turn it on to apply"} />
+          <Card>
+            <div class="flex flex-row items-center gap-2">
+              <div class={`size-2 rounded-full shrink-0 ${selected.enabled && !allOff ? "bg-success" : "bg-muted"}`} />
+              <div class="flex flex-col flex-1 min-w-0">
+                <div class="text-xs font-medium truncate">{`Editing: ${selected.name}`}</div>
+                <div class="text-xs text-muted truncate">{selected.matches[0] ?? ""}</div>
+              </div>
+              <Btn label="Open editor" primary onClick={() => setEditorOpen(true)} />
+              <Switch on={selected.enabled} onClick={() => update({ enabled: !selected.enabled })} />
+            </div>
+          </Card>
+        </div>
+      ) : null}
+
+      {selected && editorOpen ? (
+        <div class="flex flex-col gap-2 w-full">
+          <div class="flex flex-row items-center gap-2 px-0.5 w-full">
+            <div class="text-xs font-semibold text-muted uppercase whitespace-nowrap">Edit boost</div>
+            <div class="flex-1 min-w-0"><div class="text-xs text-muted truncate">{selected.enabled ? "changes apply live" : "turn it on to apply"}</div></div>
+            <Btn label="Done" quiet onClick={() => setEditorOpen(false)} />
+          </div>
           <Card>
             <div class="flex flex-col gap-2 w-full">
+              {selected.tint === null && selected.font === "default" && selected.scale === 100 && selected.zaps.length === 0 && selected.rules.length === 0 && !selected.css.trim() && !selected.js.trim() && !selected.invert && selected.hue === 0 && selected.brightness === 100 && selected.contrast === 100 && selected.saturation === 100 && selected.textCase === "none" ? (
+                <div class="text-xs text-muted w-full">This boost is empty. Start with a tint or font below, or use Zap/Style on the page.</div>
+              ) : null}
               <TextInput
                 key={`${selected.id}-name`}
                 value={nameDraft}
@@ -591,15 +951,35 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
               <SwitchRow label="Enabled" on={selected.enabled} onClick={() => update({ enabled: !selected.enabled })} />
               <div class="flex flex-row flex-wrap gap-1.5">
                 <Btn
-                  label="Reload from file"
+                  label="Apply file"
                   primary
+                  onClick={() => {
+                    void engine
+                      .syncBoost(selected.id)
+                      .then(({ boost, changed, jsChanged }) => {
+                        refreshList(engine.list());
+                        selectBoost(boost);
+                        if (jsChanged) {
+                          say(`${boost.name}: CSS applied live · click Reload tab for script.js.`, "info");
+                        } else if (changed) {
+                          say(`Applied ${boost.name} from file live (no page reload).`);
+                        } else {
+                          say(`${boost.name} is already up to date with disk.`);
+                        }
+                      })
+                      .catch((error) => say(errorText(error), "error"));
+                  }}
+                />
+                <Btn
+                  label="Reload tab"
+                  quiet
                   onClick={() => {
                     void engine
                       .reloadBoost(selected.id)
                       .then(({ boost, tabs }) => {
                         refreshList(engine.list());
                         selectBoost(boost);
-                        say(`Reloaded ${boost.name} from file · ${tabs} tab${tabs === 1 ? "" : "s"} refreshed.`);
+                        say(`Reloaded ${boost.name} · ${tabs} tab${tabs === 1 ? "" : "s"} refreshed.`);
                       })
                       .catch((error) => say(errorText(error), "error"));
                   }}
@@ -637,8 +1017,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
 
             <Divider />
 
-            <div class="flex flex-col gap-2 w-full">
-              <SubHeader title="Color" hint="tint derives the palette, Arc-style" />
+            <Disclosure title="Color" hint={selected.tint ? selected.tint : "tint, contrast, filters"} open={openSection === "color"} onToggle={() => setOpenSection(openSection === "color" ? "none" : "color")}>
               <div class="flex flex-row flex-wrap gap-1.5 items-center">
                 {TINTS.map((tint) =>
                   tint.color === null ? (
@@ -692,47 +1071,21 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
               <SwitchRow label="Auto text color" hint="Readable text on the tint" on={selected.autoText} onClick={() => update({ autoText: !selected.autoText })} />
               <SwitchRow label="Tint Ardia chrome" hint="Sidebar and toolbar follow the tint" on={selected.tintChrome} onClick={() => update({ tintChrome: !selected.tintChrome })} />
               <SwitchRow label="Invert lightness" hint="Photos and video keep their colors" on={selected.invert} onClick={() => update({ invert: !selected.invert })} />
-              <StepperRow
-                label="Hue rotate"
-                display={`${selected.hue}°`}
-                onMinus={() => update({ hue: Math.max(-180, selected.hue - 15) })}
-                onPlus={() => update({ hue: Math.min(180, selected.hue + 15) })}
-              />
-              <StepperRow
-                label="Brightness"
-                display={`${selected.brightness}%`}
-                onMinus={() => update({ brightness: Math.max(50, selected.brightness - 5) })}
-                onPlus={() => update({ brightness: Math.min(150, selected.brightness + 5) })}
-              />
-              <StepperRow
-                label="Contrast"
-                display={`${selected.contrast}%`}
-                onMinus={() => update({ contrast: Math.max(50, selected.contrast - 5) })}
-                onPlus={() => update({ contrast: Math.min(150, selected.contrast + 5) })}
-              />
-              <StepperRow
-                label="Saturation"
-                display={`${selected.saturation}%`}
-                onMinus={() => update({ saturation: Math.max(0, selected.saturation - 5) })}
-                onPlus={() => update({ saturation: Math.min(200, selected.saturation + 5) })}
-              />
-            </div>
+              <StepperRow label="Hue rotate" display={`${selected.hue}°`} onMinus={() => update({ hue: Math.max(-180, selected.hue - 15) })} onPlus={() => update({ hue: Math.min(180, selected.hue + 15) })} />
+              <StepperRow label="Brightness" display={`${selected.brightness}%`} onMinus={() => update({ brightness: Math.max(50, selected.brightness - 5) })} onPlus={() => update({ brightness: Math.min(150, selected.brightness + 5) })} />
+              <StepperRow label="Contrast" display={`${selected.contrast}%`} onMinus={() => update({ contrast: Math.max(50, selected.contrast - 5) })} onPlus={() => update({ contrast: Math.min(150, selected.contrast + 5) })} />
+              <StepperRow label="Saturation" display={`${selected.saturation}%`} onMinus={() => update({ saturation: Math.max(0, selected.saturation - 5) })} onPlus={() => update({ saturation: Math.min(200, selected.saturation + 5) })} />
+            </Disclosure>
 
             <Divider />
 
-            <div class="flex flex-col gap-2 w-full">
-              <SubHeader title="Type" hint="font, size, and case" />
+            <Disclosure title="Type" hint={selected.font !== "default" || selected.scale !== 100 || selected.textCase !== "none" ? `${selected.scale}%` : "font, size, case"} open={openSection === "type"} onToggle={() => setOpenSection(openSection === "type" ? "none" : "type")}>
               <div class="flex flex-row flex-wrap gap-1.5">
                 {FONTS.map((font) => (
                   <Btn key={font.id} label={font.label} active={selected.font === font.id} onClick={() => update({ font: font.id })} />
                 ))}
               </div>
-              <StepperRow
-                label="Size"
-                display={`${selected.scale}%`}
-                onMinus={() => update({ scale: Math.max(90, selected.scale - 5) })}
-                onPlus={() => update({ scale: Math.min(150, selected.scale + 5) })}
-              />
+              <StepperRow label="Size" display={`${selected.scale}%`} onMinus={() => update({ scale: Math.max(90, selected.scale - 5) })} onPlus={() => update({ scale: Math.min(150, selected.scale + 5) })} />
               <Segmented
                 value={selected.textCase}
                 options={[
@@ -743,15 +1096,14 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                 ]}
                 onPick={(value) => update({ textCase: value as TextCase })}
               />
-            </div>
+            </Disclosure>
 
             <Divider />
 
-            <div class="flex flex-col gap-2 w-full">
-              <SubHeader title="Zap & style" hint="hide, style, or copy an element's styles" />
-              <div class="flex flex-row gap-1.5">
+            <Disclosure title="Zap & style" hint={selected.zaps.length > 0 ? `${selected.zaps.length} zapped` : "hide/copy elements"} open={openSection === "zap"} onToggle={() => setOpenSection(openSection === "zap" ? "none" : "zap")}>
+              <div class="text-xs text-muted w-full">Pick elements on the page. Zaps hide them; Copy styles grabs computed CSS into a rule.</div>
+              <div class="flex flex-row flex-wrap gap-1.5">
                 <Btn label={picking === "zap" ? "Zapping…" : "Zap element"} primary={picking === "zap"} onClick={() => void beginPick("zap")} />
-                <Btn label={picking === "style" ? "Picking…" : "Style element"} primary={picking === "style"} onClick={() => void beginPick("style")} />
                 <Btn label={picking === "copy" ? "Copying…" : "Copy styles"} primary={picking === "copy"} onClick={() => void beginPick("copy")} />
               </div>
               {selected.zaps.length > 0 ? (
@@ -778,13 +1130,17 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                     </div>
                   ))}
                 </div>
-              ) : null}
-            </div>
+              ) : (
+                <div class="text-xs text-muted w-full">No zapped elements yet.</div>
+              )}
+            </Disclosure>
 
             <Divider />
 
-            <div class="flex flex-col gap-2 w-full">
-              <SubHeader title="CSS rules" hint="picked elements, styled" />
+            <Disclosure title="CSS rules" hint={selected.rules.length > 0 ? `${selected.rules.length} rule${selected.rules.length === 1 ? "" : "s"}` : "style picked elements"} open={openSection === "rules"} onToggle={() => setOpenSection(openSection === "rules" ? "none" : "rules")}>
+              <div class="flex flex-row flex-wrap gap-1.5">
+                <Btn label={picking === "style" ? "Picking…" : "Style element"} primary={picking === "style"} onClick={() => void beginPick("style")} />
+              </div>
               {selected.rules.length === 0 ? (
                 <div class="text-xs text-muted w-full">No rules yet. Use Style element to pick one, then add declarations.</div>
               ) : null}
@@ -894,38 +1250,33 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                   </div>
                 </div>
               ) : null}
-            </div>
+            </Disclosure>
 
             <Divider />
 
-            <div class="flex flex-col gap-2 w-full">
-              <SubHeader title="Custom CSS" hint="styles.css · applies live" />
+            <Disclosure title="Custom CSS" hint={selected.css.trim() ? `${selected.css.length} chars` : "styles.css"} open={openSection === "css"} onToggle={() => setOpenSection(openSection === "css" ? "none" : "css")}>
               <div class="text-xs text-muted w-full">
-                {`${selected.css.length} chars · edit in your editor, or paste here · var(--boost-tint) and --arc-palette-* are available`}
+                {watchMode
+                  ? "Live watch is on — saving styles.css in your editor updates this page live without reloading."
+                  : "Live watch is paused — click Apply now after editing styles.css."}
               </div>
               <div class="flex flex-row flex-wrap gap-1.5">
+                <Btn label="Edit file" primary onClick={() => { void realHost.openPath(`${engine.boostDir(selected.id)}/styles.css`).catch((error) => say(errorText(error), "error")); }} />
                 <Btn
-                  label="Edit file"
-                  primary
+                  label="Apply now"
                   onClick={() => {
-                    void realHost.openPath(`${engine.boostDir(selected.id)}/styles.css`).catch((error) => say(errorText(error), "error"));
+                    void engine
+                      .syncBoost(selected.id)
+                      .then(({ boost, changed }) => {
+                        refreshList(engine.list());
+                        selectBoost(boost);
+                        say(changed ? `Applied ${boost.name}/styles.css live.` : "styles.css is already live.");
+                      })
+                      .catch((error) => say(errorText(error), "error"));
                   }}
                 />
-                <Btn
-                  label="Paste"
-                  onClick={() => {
-                    void readText().then((text) => {
-                      if (text) update({ css: text }, "CSS pasted and applied.");
-                      else say("Clipboard is empty.", "error");
-                    });
-                  }}
-                />
-                <Btn
-                  label="Copy"
-                  onClick={() => {
-                    void writeText(selected.css).then(() => say("CSS copied."));
-                  }}
-                />
+                <Btn label="Paste" onClick={() => { void readText().then((text) => { if (text) update({ css: text }, "CSS pasted and applied."); else say("Clipboard is empty.", "error"); }); }} />
+                <Btn label="Copy" onClick={() => { void writeText(selected.css).then(() => say("CSS copied.")); }} />
               </div>
               <div class="flex flex-col gap-1">
                 <div class="text-xs text-muted w-full">Presets</div>
@@ -945,41 +1296,17 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                   ))}
                 </div>
               </div>
-            </div>
+            </Disclosure>
 
             <Divider />
 
-            <div class="flex flex-col gap-2 w-full">
-              <SubHeader title="Custom JavaScript" hint="script.js · runs after reload" />
-              <div class="text-xs text-muted w-full">{`${selected.js.length} chars · boost.send/on bridge in ISOLATED world`}</div>
+            <Disclosure title="Custom JavaScript" hint={selected.js.trim() ? `${selected.js.length} chars` : "script.js"} open={openSection === "js"} onToggle={() => setOpenSection(openSection === "js" ? "none" : "js")}>
+              <div class="text-xs text-muted w-full">Runs after reload. In ISOLATED world you get `boost.send/on`.</div>
               <div class="flex flex-row flex-wrap gap-1.5">
-                <Btn
-                  label="Edit file"
-                  onClick={() => {
-                    void realHost.openPath(`${engine.boostDir(selected.id)}/script.js`).catch((error) => say(errorText(error), "error"));
-                  }}
-                />
-                <Btn
-                  label="Paste"
-                  onClick={() => {
-                    void readText().then((text) => {
-                      if (text) update({ js: text }, "JavaScript pasted. Reload the tab to run it.");
-                      else say("Clipboard is empty.", "error");
-                    });
-                  }}
-                />
-                <Btn
-                  label="Copy"
-                  onClick={() => {
-                    void writeText(selected.js).then(() => say("JavaScript copied."));
-                  }}
-                />
-                <Btn
-                  label="Reload matching tabs"
-                  onClick={() => {
-                    void engine.reloadMatching(selected).then((count) => say(`Reloaded ${count} tab${count === 1 ? "" : "s"}.`));
-                  }}
-                />
+                <Btn label="Edit file" onClick={() => { void realHost.openPath(`${engine.boostDir(selected.id)}/script.js`).catch((error) => say(errorText(error), "error")); }} />
+                <Btn label="Paste" onClick={() => { void readText().then((text) => { if (text) update({ js: text }, "JavaScript pasted. Reload the tab to run it."); else say("Clipboard is empty.", "error"); }); }} />
+                <Btn label="Copy" onClick={() => { void writeText(selected.js).then(() => say("JavaScript copied.")); }} />
+                <Btn label="Reload matching tabs" onClick={() => { void engine.reloadMatching(selected).then((count) => say(`Reloaded ${count} tab${count === 1 ? "" : "s"}.`)); }} />
               </div>
               <div class="flex flex-col gap-1">
                 <div class="text-xs text-muted w-full">Run at</div>
@@ -1004,7 +1331,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                   onPick={(value) => update({ world: value as Boost["world"] })}
                 />
               </div>
-            </div>
+            </Disclosure>
           </Card>
         </div>
       ) : null}
@@ -1012,7 +1339,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
       <div class="flex flex-col gap-2 w-full">
         <div class="flex flex-row items-center gap-2 px-0.5 w-full">
           <div class="text-xs font-semibold text-muted uppercase whitespace-nowrap">All boosts</div>
-          <div class="flex-1 min-w-0"><div class="text-xs text-muted truncate">plain files — see Folder below</div></div>
+          <div class="flex-1 min-w-0"><div class="text-xs text-muted truncate">{`${boosts.length} total`}</div></div>
           <Btn
             label={listOpen || search.trim() ? "Hide" : `Show (${boosts.length})`}
             quiet
@@ -1020,11 +1347,14 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
           />
         </div>
         {listOpen || search.trim() ? (
-          <div class="flex flex-col gap-1">
+          <div class="flex flex-col gap-1.5">
+            {boosts.length > 4 ? (
+              <TextInput value={search} placeholder="Filter boosts…" onChange={(value: string) => setSearch(value)} />
+            ) : null}
             {filtered.length === 0 ? (
               <Card>
                 <div class="text-xs text-muted w-full">
-                  {search.trim() ? "No boosts match that search." : "No boosts yet. Boost this site above, or import your Arc Boosts below."}
+                  {search.trim() ? "No boosts match that filter." : "No boosts yet. Boost this site above, or import your Arc Boosts below."}
                 </div>
               </Card>
             ) : null}
@@ -1040,6 +1370,7 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
                   }`}
                   onClick={() => {
                     selectBoost(boost);
+                    setEditorOpen(true);
                     setListOpen(false);
                   }}
                 >
@@ -1163,25 +1494,109 @@ export default function BoostsPanel(props: { popped?: boolean }, cx: ViewContext
     ) : null;
 
   if (popped) {
+    const box = `left-[${Math.round(geom.x)}px] top-[${Math.round(geom.y)}px] w-[${Math.round(geom.w)}px] h-[${Math.round(geom.h)}px]`;
+    const dragCursor =
+      dragRef.current?.mode === "resize-e"
+        ? "cursor-ew-resize"
+        : dragRef.current?.mode === "resize-s"
+          ? "cursor-ns-resize"
+          : "cursor-grabbing";
     return (
       <div
-        class={dragging ? "absolute inset-0" : `absolute left-[${geom.x}px] top-[${geom.y}px] w-[${geom.w}px] h-[${geom.h}px]`}
-        onMouseMove={dragMove}
-        onMouseUp={dragEnd}
+        class="relative size-full"
+        onKeyDown={(payload) => {
+          if (dragging && payload.key === "escape") dragEnd();
+        }}
       >
+        <div class="size-full">
+          <NativeSlot />
+        </div>
         <div
-          class={`absolute flex flex-col ${dragging ? `left-[${geom.x}px] top-[${geom.y}px] w-[${geom.w}px] h-[${geom.h}px]` : "inset-0"} rounded-2xl border border-border bg-surface shadow-lg overflow-hidden`}
+          class={`absolute flex flex-col ${box} rounded-2xl border border-border bg-surface text-foreground shadow-lg overflow-hidden`}
+          onMouseDown={() => {}}
+          onMouseMove={dragMove}
+          onMouseUp={dragEnd}
         >
           {header}
           {body}
-          {modal}
           <div
-            class="absolute bottom-0 right-0 size-5 cursor-nwse-resize flex flex-row items-end justify-end"
+            class="absolute top-10 bottom-7 right-0 w-1.5 cursor-ew-resize"
+            onMouseDown={dragStart("resize-e")}
+          />
+          <div
+            class="absolute left-4 right-7 bottom-0 h-1.5 cursor-ns-resize"
+            onMouseDown={dragStart("resize-s")}
+          />
+          <div
+            class={`absolute bottom-0 right-0 size-7 ${dragging ? "cursor-grabbing" : "cursor-grab"} flex flex-row items-end justify-end bg-surface border-t border-l border-accent rounded-tl-lg`}
             onMouseDown={dragStart("resize")}
           >
-            <div class="text-xs text-muted px-1">◢</div>
+            <div class="text-xs text-accent pr-1 pb-0.5">◢</div>
           </div>
+          {modal}
         </div>
+        {dragging ? (
+          <div
+            class={`absolute inset-0 ${dragCursor}`}
+            onMouseDown={() => {
+              if (!dragRef.current || Date.now() - dragRef.current.startedAt > 120) dragEnd();
+            }}
+            onMouseMove={dragMove}
+            onMouseUp={dragEnd}
+          />
+        ) : null}
+      </div>
+    );
+  }
+
+  if (windowId) {
+    const splitter = (
+      <div
+        class={`w-2 shrink-0 h-full cursor-ew-resize ${
+          resizing
+            ? "bg-accent"
+            : sidebarSide === "right"
+              ? "bg-background border-l border-border hover:bg-accent"
+              : "bg-background border-r border-border hover:bg-accent"
+        }`}
+        onMouseDown={resizeStart}
+      />
+    );
+    const sidebar = (
+      <div
+        class={`w-[${Math.round(sidebarWidth)}px] shrink-0 h-full bg-background text-foreground flex flex-col overflow-hidden`}
+      >
+        {header}
+        {body}
+        {modal}
+      </div>
+    );
+    return (
+      <div
+        class="relative flex flex-row size-full"
+        onMouseMove={resizeMove}
+        onMouseUp={resizeEnd}
+        onKeyDown={(payload) => {
+          if (resizing && payload.key === "escape") resizeEnd();
+        }}
+      >
+        {sidebarSide === "left" ? sidebar : null}
+        {sidebarSide === "left" ? splitter : null}
+        <div class="flex-1 min-w-0 h-full">
+          <NativeSlot />
+        </div>
+        {sidebarSide === "right" ? splitter : null}
+        {sidebarSide === "right" ? sidebar : null}
+        {resizing ? (
+          <div
+            class="absolute inset-0 cursor-ew-resize"
+            onMouseDown={() => {
+              if (!resizeRef.current || Date.now() - resizeRef.current.startedAt > 120) resizeEnd();
+            }}
+            onMouseMove={resizeMove}
+            onMouseUp={resizeEnd}
+          />
+        ) : null}
       </div>
     );
   }

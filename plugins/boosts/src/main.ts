@@ -3,7 +3,7 @@
 
 import { command } from "ardia/chrome";
 import { broadcast, message } from "ardia/extensions";
-import { active } from "ardia/tabs";
+import { active, activeChanged, closed, opened } from "ardia/tabs";
 import { hostOf, isWebUrl, parseDeclarationLines, primaryBoostForUrl, type Rule, type Zap } from "./boosts.ts";
 import { engine, realHost } from "./instance.ts";
 import { TOPIC_PICK_DONE, TOPIC_PICK_READY, TOPIC_PICK_START, TOPIC_PICKED } from "./picker.ts";
@@ -161,6 +161,18 @@ async function main(): Promise<void> {
 
   command.on((event: { command: string }) => {
     void handleCommand(event.command);
+  });
+
+  // Keep each open window's panel attached to that window's active tab and
+  // clean up mounts if a window is closed.
+  activeChanged.on(() => {
+    void engine.syncWindowPanels();
+  });
+  closed.on(() => {
+    void engine.syncWindowPanels();
+  });
+  opened.on(() => {
+    void engine.syncWindowPanels();
   });
 
   message.on((event: { topic: string; payload: unknown }) => {

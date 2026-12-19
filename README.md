@@ -31,3 +31,17 @@ Ardia Settings › Plugins. Ardia hot-reloads plugins on file changes.
   bind them to Ardia's `ardia/*` modules.
 - Tests: `node --test test/*.test.ts` (Node 24 type-stripping).
 - Bundle check: `bun build src/main.ts src/panel.tsx --external 'ardia/*'`.
+
+## Deploy plugins locally (copy mode)
+
+Symlinks in `~/.config/ardia/plugins` can be unreliable for Ardia plugin loading. Use the deploy script to copy real folders instead:
+
+```bash
+# deploy all plugins from this repo
+scripts/deploy-plugins.sh
+
+# deploy only Boosts
+scripts/deploy-plugins.sh boosts
+```
+
+By default this deploys to `~/.config/ardia/plugins` and backs up any existing target as `<name>.bak-<timestamp>` before copying.

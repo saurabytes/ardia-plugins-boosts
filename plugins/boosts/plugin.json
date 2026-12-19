@@ -61,5 +61,5 @@
   "main": "src/main.ts",
   "manifest": 3,
   "name": "Boosts",
-  "version": "0.1.7"
+  "version": "0.1.13"
 }
