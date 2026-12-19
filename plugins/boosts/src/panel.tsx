@@ -178,11 +178,14 @@ function Disclosure(props: { title: string; hint?: string; open: boolean; onTogg
 
 // ---------- panel ----------
 
+const DEFAULT_GEOM = { x: 12, y: 12, w: 384, h: 600 };
+
 export default function BoostsPanel(
-  props: { windowId?: string },
-  cx: ViewContext<{ windowId?: string }>,
+  props: { windowId?: string; popped?: boolean },
+  cx: ViewContext<{ windowId?: string; popped?: boolean }>,
 ) {
   const windowId = typeof props.windowId === "string" && props.windowId ? props.windowId : undefined;
+  const popped = props.popped === true;
   const [boosts, setBoosts] = cx.useState<Boost[]>([]);
   // The open page: when mounted for a specific window, follow that window's
   // own active tab so multiple windows can inspect different websites at once.
@@ -238,8 +241,48 @@ export default function BoostsPanel(
     setSidebarWidthState(next);
   };
   const [sidebarSide, setSidebarSideState] = cx.useState<"left" | "right">(() => engine.sidebarSide());
-  const resizeRef = cx.useRef<{ sx: number; w0: number; side: "left" | "right" } | null>(null);
+  const resizeRef = cx.useRef<{ sx: number; w0: number; side: "left" | "right"; startedAt: number } | null>(null);
   const [resizing, setResizing] = cx.useState<boolean>(false);
+  const initGeom = (): { x: number; y: number; w: number; h: number } => {
+    const saved = engine.settings().popGeom;
+    if (
+      saved &&
+      Number.isFinite(saved.x) &&
+      Number.isFinite(saved.y) &&
+      Number.isFinite(saved.w) &&
+      Number.isFinite(saved.h) &&
+      saved.x >= 0 &&
+      saved.x <= 1200 &&
+      saved.y >= 0 &&
+      saved.y <= 700
+    ) {
+      return {
+        x: Math.round(saved.x),
+        y: Math.round(saved.y),
+        w: Math.min(720, Math.max(300, Math.round(saved.w))),
+        h: Math.min(1000, Math.max(320, Math.round(saved.h))),
+      };
+    }
+    return { ...DEFAULT_GEOM };
+  };
+  const [geom, setGeomState] = cx.useState<{ x: number; y: number; w: number; h: number }>(initGeom);
+  const geomRef = cx.useRef<{ x: number; y: number; w: number; h: number }>(geom);
+  const setGeom = (next: { x: number; y: number; w: number; h: number }) => {
+    geomRef.current = next;
+    setGeomState(next);
+  };
+  const dragRef = cx.useRef<{
+    mode: "move" | "resize" | "resize-e" | "resize-s";
+    sx: number;
+    sy: number;
+    x0: number;
+    y0: number;
+    w0: number;
+    h0: number;
+    active: boolean;
+    startedAt: number;
+  } | null>(null);
+  const [dragging, setDragging] = cx.useState<boolean>(false);
   const wired = cx.useRef<boolean>(false);
   const wiringGen = cx.useRef<number>(0);
   const lastTick = cx.useRef<number>(0);
@@ -494,13 +537,17 @@ export default function BoostsPanel(
   ];
 
   const resizeStart = (payload: { x: number; y: number }) => {
-    if (!windowId || typeof payload?.x !== "number") return;
-    resizeRef.current = { sx: payload.x, w0: sidebarWidthRef.current, side: sidebarSide };
+    if (!windowId || popped || typeof payload?.x !== "number") return;
+    resizeRef.current = { sx: payload.x, w0: sidebarWidthRef.current, side: sidebarSide, startedAt: Date.now() };
     setResizing(true);
   };
-  const resizeMove = (payload: { x: number; y: number }) => {
+  const resizeMove = (payload: { x: number; y: number; buttons?: number }) => {
     const drag = resizeRef.current;
     if (!drag || typeof payload?.x !== "number") return;
+    if (typeof payload.buttons === "number" && payload.buttons === 0) {
+      resizeEnd();
+      return;
+    }
     const dx = payload.x - drag.sx;
     const raw = drag.side === "right" ? drag.w0 - dx : drag.w0 + dx;
     const next = Math.min(640, Math.max(280, Math.round(raw)));
@@ -514,12 +561,96 @@ export default function BoostsPanel(
     void engine.setSidebarWidth(sidebarWidthRef.current);
   };
 
+  const dragStart =
+    (mode: "move" | "resize" | "resize-e" | "resize-s") =>
+    (payload: { x: number; y: number }) => {
+      if (!popped || typeof payload?.x !== "number" || typeof payload?.y !== "number") return;
+      const g = geomRef.current;
+      const immediate = mode !== "move";
+      dragRef.current = {
+        mode,
+        sx: payload.x,
+        sy: payload.y,
+        x0: g.x,
+        y0: g.y,
+        w0: g.w,
+        h0: g.h,
+        active: immediate,
+        startedAt: Date.now(),
+      };
+      if (immediate) setDragging(true);
+    };
+  const dragMove = (payload: { x: number; y: number; buttons?: number }) => {
+    const drag = dragRef.current;
+    if (!drag || typeof payload?.x !== "number" || typeof payload?.y !== "number") return;
+    if (typeof payload.buttons === "number" && payload.buttons === 0) {
+      dragEnd();
+      return;
+    }
+    const dx = payload.x - drag.sx;
+    const dy = payload.y - drag.sy;
+    if (!drag.active) {
+      if (Math.abs(dx) < 3 && Math.abs(dy) < 3) return;
+      drag.active = true;
+      setDragging(true);
+    }
+    let next = geomRef.current;
+    if (drag.mode === "move") {
+      next = {
+        x: Math.max(0, Math.min(2000, Math.round(drag.x0 + dx))),
+        y: Math.max(0, Math.min(1200, Math.round(drag.y0 + dy))),
+        w: drag.w0,
+        h: drag.h0,
+      };
+    } else if (drag.mode === "resize") {
+      next = {
+        x: drag.x0,
+        y: drag.y0,
+        w: Math.max(300, Math.min(720, Math.round(drag.w0 + dx))),
+        h: Math.max(320, Math.min(1000, Math.round(drag.h0 + dy))),
+      };
+    } else if (drag.mode === "resize-e") {
+      next = {
+        x: drag.x0,
+        y: drag.y0,
+        w: Math.max(300, Math.min(720, Math.round(drag.w0 + dx))),
+        h: drag.h0,
+      };
+    } else {
+      next = {
+        x: drag.x0,
+        y: drag.y0,
+        w: drag.w0,
+        h: Math.max(320, Math.min(1000, Math.round(drag.h0 + dy))),
+      };
+    }
+    if (
+      next.x === geomRef.current.x &&
+      next.y === geomRef.current.y &&
+      next.w === geomRef.current.w &&
+      next.h === geomRef.current.h
+    ) {
+      return;
+    }
+    setGeom(next);
+  };
+  const dragEnd = () => {
+    const active = dragRef.current?.active === true;
+    if (!dragRef.current && !dragging) return;
+    dragRef.current = null;
+    setDragging(false);
+    if (active) void engine.setPopGeom(geomRef.current);
+  };
+
   const header = (
     <div class="relative shrink-0">
       <LiquidGlass radius={0} />
       <div class="relative flex flex-col gap-1 px-3 py-1.5 border-b border-border">
         <div class="flex flex-row items-center gap-1.5">
-          <div class="flex-1 min-w-0">
+          <div
+            class={`flex-1 min-w-0 ${popped ? (dragging ? "cursor-grabbing" : "cursor-grab") : ""}`}
+            onMouseDown={popped ? dragStart("move") : undefined}
+          >
             <div class="truncate text-sm font-semibold">Boosts</div>
             <div class="text-xs text-muted truncate">
               {`${tabHost ? `for ${tabHost}` : "site styles"} · ${onCount} on`}
@@ -537,18 +668,27 @@ export default function BoostsPanel(
               }}
             />
           </div>
-          {windowId ? (
-            <Btn
-              label={sidebarSide === "right" ? "Left" : "Right"}
-              quiet
-              onClick={() => {
-                const next = sidebarSide === "right" ? "left" : "right";
-                setSidebarSideState(next);
-                void engine.setSidebarSide(next);
-              }}
-            />
+          {popped ? (
+            <Btn label="Dock" quiet onClick={() => void engine.dockBack(windowId)} />
+          ) : windowId ? (
+            <div class="flex flex-row items-center gap-1 shrink-0">
+              <Btn
+                label={sidebarSide === "right" ? "Left" : "Right"}
+                quiet
+                onClick={() => {
+                  const next = sidebarSide === "right" ? "left" : "right";
+                  setSidebarSideState(next);
+                  void engine.setSidebarSide(next);
+                }}
+              />
+              <Btn label="Pop out" quiet onClick={() => void engine.popOut(windowId)} />
+            </div>
           ) : null}
-          <Btn label="Close" quiet onClick={() => void engine.closePanel(windowId)} />
+          <Btn
+            label="Close"
+            quiet
+            onClick={() => void (popped ? engine.closePopped(windowId) : engine.closePanel(windowId))}
+          />
         </div>
         {status.text ? (
           <div class="flex flex-row items-center gap-2">
@@ -1353,10 +1493,72 @@ export default function BoostsPanel(
       />
     ) : null;
 
+  if (popped) {
+    const box = `left-[${Math.round(geom.x)}px] top-[${Math.round(geom.y)}px] w-[${Math.round(geom.w)}px] h-[${Math.round(geom.h)}px]`;
+    const dragCursor =
+      dragRef.current?.mode === "resize-e"
+        ? "cursor-ew-resize"
+        : dragRef.current?.mode === "resize-s"
+          ? "cursor-ns-resize"
+          : "cursor-grabbing";
+    return (
+      <div
+        class="relative size-full"
+        onKeyDown={(payload) => {
+          if (dragging && payload.key === "escape") dragEnd();
+        }}
+      >
+        <div class="size-full">
+          <NativeSlot />
+        </div>
+        <div
+          class={`absolute flex flex-col ${box} rounded-2xl border border-border bg-surface text-foreground shadow-lg overflow-hidden`}
+          onMouseDown={() => {}}
+          onMouseMove={dragMove}
+          onMouseUp={dragEnd}
+        >
+          {header}
+          {body}
+          <div
+            class="absolute top-10 bottom-7 right-0 w-1.5 cursor-ew-resize"
+            onMouseDown={dragStart("resize-e")}
+          />
+          <div
+            class="absolute left-4 right-7 bottom-0 h-1.5 cursor-ns-resize"
+            onMouseDown={dragStart("resize-s")}
+          />
+          <div
+            class={`absolute bottom-0 right-0 size-7 ${dragging ? "cursor-grabbing" : "cursor-grab"} flex flex-row items-end justify-end bg-surface border-t border-l border-accent rounded-tl-lg`}
+            onMouseDown={dragStart("resize")}
+          >
+            <div class="text-xs text-accent pr-1 pb-0.5">◢</div>
+          </div>
+          {modal}
+        </div>
+        {dragging ? (
+          <div
+            class={`absolute inset-0 ${dragCursor}`}
+            onMouseDown={() => {
+              if (!dragRef.current || Date.now() - dragRef.current.startedAt > 120) dragEnd();
+            }}
+            onMouseMove={dragMove}
+            onMouseUp={dragEnd}
+          />
+        ) : null}
+      </div>
+    );
+  }
+
   if (windowId) {
     const splitter = (
       <div
-        class={`w-1.5 shrink-0 h-full cursor-ew-resize hover:bg-accent ${resizing ? "bg-accent" : "bg-border"}`}
+        class={`w-2 shrink-0 h-full cursor-ew-resize ${
+          resizing
+            ? "bg-accent"
+            : sidebarSide === "right"
+              ? "bg-background border-l border-border hover:bg-accent"
+              : "bg-background border-r border-border hover:bg-accent"
+        }`}
         onMouseDown={resizeStart}
       />
     );
@@ -1385,6 +1587,16 @@ export default function BoostsPanel(
         </div>
         {sidebarSide === "right" ? splitter : null}
         {sidebarSide === "right" ? sidebar : null}
+        {resizing ? (
+          <div
+            class="absolute inset-0 cursor-ew-resize"
+            onMouseDown={() => {
+              if (!resizeRef.current || Date.now() - resizeRef.current.startedAt > 120) resizeEnd();
+            }}
+            onMouseMove={resizeMove}
+            onMouseUp={resizeEnd}
+          />
+        ) : null}
       </div>
     );
   }

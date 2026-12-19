@@ -352,7 +352,7 @@ test("startPick arms the pending pick for both entry paths", async () => {
   assert.equal(fake.scripts.has("boosts-picker"), false);
 });
 
-test("popOut floats the panel in the overlay slot; dockBack returns it to the window side panel", async () => {
+test("popOut floats the panel inside content.root wrap; dockBack returns it to the window side panel", async () => {
   const fake = fakeHost();
   const engine = createEngine(fake.host);
   await engine.init();
@@ -362,7 +362,8 @@ test("popOut floats the panel in the overlay slot; dockBack returns it to the wi
   assert.equal(await engine.popOut(), true);
   assert.equal(engine.isPopped(), true);
   assert.equal(fake.slots.size, 1);
-  assert.equal([...fake.slots.values()][0].slot, "content.overlay");
+  assert.equal([...fake.slots.values()][0].slot, "content.root");
+  assert.equal([...fake.slots.values()][0].mode, "wrap");
   assert.equal([...fake.slots.values()][0].key, "tab-1");
   assert.deepEqual([...fake.slots.values()][0].props, { windowId: "win-1", popped: true });
 

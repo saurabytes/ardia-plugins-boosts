@@ -176,34 +176,25 @@ export function createEngine(host: Host) {
     return windowKeyOf(resolveTargetTab());
   }
 
-  // Per-window panels: Ardia's dock rail is global across every open window.
-  // For sidebar mode (!popped), wrap content.root keyed by the window's active
-  // tabId so the webpage shrinks cleanly alongside a true right-edge sidebar in
-  // ONLY that window (never overlapping or blocking page interaction). For
-  // pop-out mode (popped), mount in content.overlay keyed by that same tabId.
+  // Per-window panels: Ardia's dock rail is global across every open window,
+  // and content.overlay places ShellView's full-viewport focus hitbox above
+  // NativeView (blocking clicks on the page). Wrapping content.root keyed by
+  // each window's active tabId places <NativeSlot /> above ShellView's root
+  // hitbox for BOTH sidebar and floating pop-out modes, keeping the webpage
+  // 100% interactive while scoping each panel strictly to its own window.
   async function mountWindowPanel(wKey: string, tab: TabLike, popped: boolean): Promise<boolean> {
     const existing = windowPanels.get(wKey);
     if (existing && existing.tabId === tab.id && existing.popped === popped) return true;
     let handle: number;
     try {
-      handle = await host.registerSlot(
-        popped
-          ? {
-              slot: "content.overlay",
-              key: tab.id,
-              view: "src/panel.tsx",
-              export: "default",
-              props: { windowId: wKey, popped: true },
-            }
-          : {
-              slot: "content.root",
-              key: tab.id,
-              mode: "wrap",
-              view: "src/panel.tsx",
-              export: "default",
-              props: { windowId: wKey, popped: false },
-            },
-      );
+      handle = await host.registerSlot({
+        slot: "content.root",
+        key: tab.id,
+        mode: "wrap",
+        view: "src/panel.tsx",
+        export: "default",
+        props: { windowId: wKey, popped },
+      });
     } catch {
       return false;
     }
