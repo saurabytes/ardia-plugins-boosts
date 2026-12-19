@@ -282,17 +282,23 @@ test("Arc import reads extension folders and dedupes", async () => {
   assert.match(second.skipped[0], /already imported/);
 });
 
-test("panel opens on init in the active window only and toggles closed and open", async () => {
+test("panel stays closed on init and toggles open and closed on demand", async () => {
   const fake = fakeHost();
   const engine = createEngine(fake.host);
   await engine.init();
-  assert.equal(engine.panelOpen(), true);
+  assert.equal(engine.panelOpen(), false);
   assert.equal(fake.docks.size, 0);
+  assert.equal(fake.slots.size, 0);
+  assert.equal(engine.panelOpens(), 0);
+
+  assert.equal(await engine.togglePanel(), true);
+  assert.equal(engine.panelOpen(), true);
   assert.equal(fake.slots.size, 1);
   assert.equal([...fake.slots.values()][0].slot, "content.root");
   assert.equal([...fake.slots.values()][0].mode, "wrap");
   assert.equal([...fake.slots.values()][0].key, "tab-1");
-  assert.deepEqual([...fake.slots.values()][0].props, { windowId: "win-1", popped: false });
+  assert.equal(([...fake.slots.values()][0].props as { windowId?: string; popped?: boolean }).windowId, "win-1");
+  assert.equal(([...fake.slots.values()][0].props as { windowId?: string; popped?: boolean }).popped, false);
 
   assert.equal(await engine.togglePanel(), false);
   assert.equal(engine.panelOpen(), false);
@@ -356,6 +362,10 @@ test("popOut floats the panel inside content.root wrap; dockBack returns it to t
   const fake = fakeHost();
   const engine = createEngine(fake.host);
   await engine.init();
+  assert.equal(fake.slots.size, 0);
+  assert.equal(engine.isPopped(), false);
+
+  assert.equal(await engine.openPanel(), true);
   assert.equal(fake.slots.size, 1);
   assert.equal(engine.isPopped(), false);
 
@@ -365,7 +375,8 @@ test("popOut floats the panel inside content.root wrap; dockBack returns it to t
   assert.equal([...fake.slots.values()][0].slot, "content.root");
   assert.equal([...fake.slots.values()][0].mode, "wrap");
   assert.equal([...fake.slots.values()][0].key, "tab-1");
-  assert.deepEqual([...fake.slots.values()][0].props, { windowId: "win-1", popped: true });
+  assert.equal(([...fake.slots.values()][0].props as { windowId?: string; popped?: boolean }).windowId, "win-1");
+  assert.equal(([...fake.slots.values()][0].props as { windowId?: string; popped?: boolean }).popped, true);
 
   // Toggle while popped docks back instead of closing.
   const opensBefore = engine.panelOpens();
@@ -374,7 +385,8 @@ test("popOut floats the panel inside content.root wrap; dockBack returns it to t
   assert.equal(fake.slots.size, 1);
   assert.equal([...fake.slots.values()][0].slot, "content.root");
   assert.equal([...fake.slots.values()][0].mode, "wrap");
-  assert.deepEqual([...fake.slots.values()][0].props, { windowId: "win-1", popped: false });
+  assert.equal(([...fake.slots.values()][0].props as { windowId?: string; popped?: boolean }).windowId, "win-1");
+  assert.equal(([...fake.slots.values()][0].props as { windowId?: string; popped?: boolean }).popped, false);
   assert.equal(engine.panelOpens(), opensBefore + 1);
 
   // Pop out again, then dock back explicitly.
@@ -384,7 +396,41 @@ test("popOut floats the panel inside content.root wrap; dockBack returns it to t
   assert.equal(fake.slots.size, 1);
   assert.equal([...fake.slots.values()][0].slot, "content.root");
   assert.equal([...fake.slots.values()][0].mode, "wrap");
-  assert.deepEqual([...fake.slots.values()][0].props, { windowId: "win-1", popped: false });
+  assert.equal(([...fake.slots.values()][0].props as { windowId?: string; popped?: boolean }).windowId, "win-1");
+  assert.equal(([...fake.slots.values()][0].props as { windowId?: string; popped?: boolean }).popped, false);
+
+  // Pop out and close explicitly (including via mountId): leaves zero live slots.
+  assert.equal(await engine.popOut(), true);
+  const popMountId = ([...fake.slots.values()][0].props as { mountId?: number }).mountId;
+  assert.equal(typeof popMountId, "number");
+  assert.equal(await engine.closePopped("win-1", popMountId), true);
+  assert.equal(fake.slots.size, 0);
+  assert.equal(engine.panelOpen(), false);
+  assert.equal(engine.isPopped(), false);
+});
+
+test("concurrent popOut, tab switches, and closePopped never leak an orphaned mount", async () => {
+  const fake = fakeHost();
+  const baseRegisterSlot = fake.host.registerSlot;
+  fake.host.registerSlot = async (options) => {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    return baseRegisterSlot(options);
+  };
+  const engine = createEngine(fake.host);
+  await engine.init();
+  await engine.openPanel();
+
+  // Fire overlapping popOut + tab switch sync + closePopped concurrently.
+  const p1 = engine.popOut("win-1");
+  fake.tabs[0].active = false;
+  fake.tabs[1].active = true;
+  const p2 = engine.syncWindowPanels();
+  const p3 = engine.closePopped("win-1");
+  await Promise.all([p1, p2, p3]);
+
+  assert.equal(fake.slots.size, 0);
+  assert.equal(engine.panelOpen("win-1"), false);
+  assert.equal(engine.isPopped("win-1"), false);
 });
 
 test("panels are scoped per window, follow tab switches, and allow multiple windows simultaneously", async () => {
@@ -400,7 +446,12 @@ test("panels are scoped per window, follow tab switches, and allow multiple wind
   const engine = createEngine(fake.host);
   await engine.init();
 
-  // Only win-1 opened on init — win-2 stays clean.
+  // Neither window auto-opens on init.
+  assert.deepEqual(engine.openWindowIds(), []);
+  assert.equal(fake.slots.size, 0);
+
+  // Open Boosts in win-1 only — win-2 stays clean.
+  assert.equal(await engine.togglePanel(), true);
   assert.deepEqual(engine.openWindowIds(), ["win-1"]);
   assert.equal(engine.panelOpen("win-1"), true);
   assert.equal(engine.panelOpen("win-2"), false);

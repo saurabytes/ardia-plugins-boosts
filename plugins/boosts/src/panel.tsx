@@ -181,11 +181,13 @@ function Disclosure(props: { title: string; hint?: string; open: boolean; onTogg
 const DEFAULT_GEOM = { x: 12, y: 12, w: 384, h: 600 };
 
 export default function BoostsPanel(
-  props: { windowId?: string; popped?: boolean },
-  cx: ViewContext<{ windowId?: string; popped?: boolean }>,
+  props: { windowId?: string; popped?: boolean; mountId?: number },
+  cx: ViewContext<{ windowId?: string; popped?: boolean; mountId?: number }>,
 ) {
   const windowId = typeof props.windowId === "string" && props.windowId ? props.windowId : undefined;
   const popped = props.popped === true;
+  const mountId = typeof props.mountId === "number" ? props.mountId : undefined;
+  const [dismissed, setDismissed] = cx.useState<boolean>(false);
   const [boosts, setBoosts] = cx.useState<Boost[]>([]);
   // The open page: when mounted for a specific window, follow that window's
   // own active tab so multiple windows can inspect different websites at once.
@@ -304,7 +306,7 @@ export default function BoostsPanel(
   const allOff = engine.settings().allOff === true;
   const onCount = boosts.filter((boost) => boost.enabled).length;
   watchedIdRef.current = activeWatchBoost?.id ?? null;
-  engine.setWatchedBoost(watchMode ? watchedIdRef.current : null, windowId);
+  engine.setWatchedBoost(!dismissed && watchMode ? watchedIdRef.current : null, windowId);
 
   const say = (text: string, kind: Status["kind"] = "ok") => {
     setStatus({ text, kind });
@@ -474,7 +476,7 @@ export default function BoostsPanel(
       });
     }, 2000);
   };
-  ensureWired();
+  if (!dismissed) ensureWired();
 
   // Auto-select: follow the open website. Re-evaluated whenever an input
   // changes — panel (re)open, tab/site change, boosts finishing their
@@ -642,6 +644,28 @@ export default function BoostsPanel(
     if (active) void engine.setPopGeom(geomRef.current);
   };
 
+  const closeThisPanel = () => {
+    wiringGen.current += 1;
+    dragRef.current = null;
+    resizeRef.current = null;
+    setDragging(false);
+    setResizing(false);
+    if (intervalId.current) {
+      clearInterval(intervalId.current);
+      intervalId.current = null;
+    }
+    if (watchIntervalId.current) {
+      clearInterval(watchIntervalId.current);
+      watchIntervalId.current = null;
+    }
+    if (statusTimer.current) {
+      clearTimeout(statusTimer.current);
+      statusTimer.current = null;
+    }
+    setDismissed(true);
+    void (popped ? engine.closePopped(windowId, mountId) : engine.closePanel(windowId, mountId));
+  };
+
   const header = (
     <div class="relative shrink-0">
       <LiquidGlass radius={0} />
@@ -684,11 +708,7 @@ export default function BoostsPanel(
               <Btn label="Pop out" quiet onClick={() => void engine.popOut(windowId)} />
             </div>
           ) : null}
-          <Btn
-            label="Close"
-            quiet
-            onClick={() => void (popped ? engine.closePopped(windowId) : engine.closePanel(windowId))}
-          />
+          <Btn label="Close" quiet onClick={closeThisPanel} />
         </div>
         {status.text ? (
           <div class="flex flex-row items-center gap-2">
@@ -1493,6 +1513,16 @@ export default function BoostsPanel(
       />
     ) : null;
 
+  if (dismissed) {
+    return windowId || popped ? (
+      <div class="size-full">
+        <NativeSlot />
+      </div>
+    ) : (
+      <div />
+    );
+  }
+
   if (popped) {
     const box = `left-[${Math.round(geom.x)}px] top-[${Math.round(geom.y)}px] w-[${Math.round(geom.w)}px] h-[${Math.round(geom.h)}px]`;
     const dragCursor =
@@ -1513,14 +1543,13 @@ export default function BoostsPanel(
         </div>
         <div
           class={`absolute flex flex-col ${box} rounded-2xl border border-border bg-surface text-foreground shadow-lg overflow-hidden`}
-          onMouseDown={() => {}}
           onMouseMove={dragMove}
           onMouseUp={dragEnd}
         >
           {header}
           {body}
           <div
-            class="absolute top-10 bottom-7 right-0 w-1.5 cursor-ew-resize"
+            class="absolute top-14 bottom-7 right-0 w-1.5 cursor-ew-resize"
             onMouseDown={dragStart("resize-e")}
           />
           <div

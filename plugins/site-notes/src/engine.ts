@@ -217,9 +217,6 @@ export function createEngine(host: Host) {
     await ensureDir();
     await loadAll();
     await startWatching();
-    if (!(await openPanel())) {
-      problems.push("The Site Notes panel could not be opened. Use the Site Notes: Toggle Panel command to retry.");
-    }
     return { notes: list(), problems: [...problems] };
   }
 

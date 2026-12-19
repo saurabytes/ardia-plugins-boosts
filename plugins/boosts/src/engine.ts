@@ -139,15 +139,39 @@ export function createEngine(host: Host) {
   let lastUpdate: LiveUpdate | null = null;
   const MAX_SUB_WATCHES = 24;
   interface WindowPanel {
+    mountId: number;
     windowId: string;
     tabId: string;
     handle: number;
     popped: boolean;
   }
   const windowPanels = new Map<string, WindowPanel>();
+  const liveMounts = new Map<number, WindowPanel>();
+  let nextMountId = 0;
   let panelOpens = 0;
-  let syncingPanels = false;
-  let resyncPanels = false;
+  let panelOpQueue: Promise<unknown> = Promise.resolve();
+
+  function enqueuePanelOp<T>(fn: () => Promise<T>): Promise<T> {
+    const next = panelOpQueue.then(fn, fn);
+    panelOpQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  async function unregisterPanelEntry(entry: WindowPanel): Promise<boolean> {
+    liveMounts.delete(entry.mountId);
+    const current = windowPanels.get(entry.windowId);
+    if (current && current.mountId === entry.mountId) {
+      windowPanels.delete(entry.windowId);
+    }
+    try {
+      return await host.unregisterMount(entry.handle);
+    } catch {
+      return false;
+    }
+  }
 
   const DEFAULT_WINDOW = "__default__";
 
@@ -182,9 +206,21 @@ export function createEngine(host: Host) {
   // each window's active tabId places <NativeSlot /> above ShellView's root
   // hitbox for BOTH sidebar and floating pop-out modes, keeping the webpage
   // 100% interactive while scoping each panel strictly to its own window.
-  async function mountWindowPanel(wKey: string, tab: TabLike, popped: boolean): Promise<boolean> {
+  // All mount/unmount transitions run serialized through enqueuePanelOp so
+  // concurrent tab events and clicks can never orphan a slot handle.
+  async function mountWindowPanelUnlocked(wKey: string, tab: TabLike, popped: boolean): Promise<boolean> {
     const existing = windowPanels.get(wKey);
     if (existing && existing.tabId === tab.id && existing.popped === popped) return true;
+    const hadExisting = Boolean(existing);
+    // Unregister any previous mount on this window (and any straggler on the
+    // target tab) BEFORE registering the replacement so two content.root
+    // wrappers are never stacked on the same tab.
+    for (const entry of [...liveMounts.values()]) {
+      if (entry.windowId === wKey || entry.tabId === tab.id) {
+        await unregisterPanelEntry(entry);
+      }
+    }
+    const mountId = ++nextMountId;
     let handle: number;
     try {
       handle = await host.registerSlot({
@@ -193,59 +229,89 @@ export function createEngine(host: Host) {
         mode: "wrap",
         view: "src/panel.tsx",
         export: "default",
-        props: { windowId: wKey, popped },
+        props: { windowId: wKey, popped, mountId },
       });
     } catch {
       return false;
     }
-    windowPanels.set(wKey, { windowId: wKey, tabId: tab.id, handle, popped });
-    if (existing) {
-      try {
-        await host.unregisterMount(existing.handle);
-      } catch {
-        // Previous overlay may already be gone.
-      }
-    } else {
+    const mounted: WindowPanel = { mountId, windowId: wKey, tabId: tab.id, handle, popped };
+    windowPanels.set(wKey, mounted);
+    liveMounts.set(mountId, mounted);
+    if (!hadExisting) {
       panelOpens += 1;
     }
     return true;
   }
 
-  async function openPanel(windowId?: string, options?: { popped?: boolean }): Promise<boolean> {
-    const tab = resolveTargetTab(windowId);
-    if (!tab) return false;
-    const wKey = windowId && windowId.trim() ? windowId : windowKeyOf(tab);
-    const existing = windowPanels.get(wKey);
-    const popped = options?.popped ?? existing?.popped ?? false;
-    return mountWindowPanel(wKey, tab, popped);
+  function openPanel(windowId?: string, options?: { popped?: boolean }): Promise<boolean> {
+    return enqueuePanelOp(async () => {
+      const tab = resolveTargetTab(windowId);
+      if (!tab) return false;
+      const wKey = windowId && windowId.trim() ? windowId : windowKeyOf(tab);
+      const existing = windowPanels.get(wKey);
+      const popped = options?.popped ?? existing?.popped ?? false;
+      return mountWindowPanelUnlocked(wKey, tab, popped);
+    });
   }
 
-  async function closePanel(windowId?: string): Promise<boolean> {
+  async function closePanelUnlocked(windowId?: string, mountId?: number): Promise<boolean> {
     const wKey = resolveWindowKey(windowId);
-    const existing = windowPanels.get(wKey);
-    if (!existing) return true;
+    const activeTabId = resolveTargetTab(windowId)?.id ?? null;
+    const toRemove = new Map<number, WindowPanel>();
+    const byWindow = windowPanels.get(wKey);
+    if (byWindow) toRemove.set(byWindow.mountId, byWindow);
+    if (typeof mountId === "number") {
+      const byMount = liveMounts.get(mountId);
+      if (byMount) toRemove.set(byMount.mountId, byMount);
+    }
+    for (const entry of liveMounts.values()) {
+      if (entry.windowId === wKey || (activeTabId && entry.tabId === activeTabId)) {
+        toRemove.set(entry.mountId, entry);
+      }
+    }
     windowPanels.delete(wKey);
     watchedBoosts.delete(wKey);
-    void syncSubWatches();
-    try {
-      return await host.unregisterMount(existing.handle);
-    } catch {
-      return false;
+    for (const entry of toRemove.values()) {
+      windowPanels.delete(entry.windowId);
+      watchedBoosts.delete(entry.windowId);
     }
+    void syncSubWatches();
+    if (toRemove.size === 0) return true;
+    let ok = true;
+    for (const entry of toRemove.values()) {
+      const removed = await unregisterPanelEntry(entry);
+      if (!removed) ok = false;
+    }
+    return ok;
   }
 
-  async function togglePanel(windowId?: string): Promise<boolean> {
-    const wKey = resolveWindowKey(windowId);
-    const existing = windowPanels.get(wKey);
-    if (existing) {
-      if (existing.popped) {
-        await dockBack(wKey);
+  function closePanel(windowId?: string, mountId?: number): Promise<boolean> {
+    return enqueuePanelOp(() => closePanelUnlocked(windowId, mountId));
+  }
+
+  function togglePanel(windowId?: string): Promise<boolean> {
+    return enqueuePanelOp(async () => {
+      const wKey = resolveWindowKey(windowId);
+      const existing = windowPanels.get(wKey);
+      if (existing) {
+        if (existing.popped) {
+          const tab = resolveTargetTab(wKey);
+          if (tab) {
+            const ok = await mountWindowPanelUnlocked(wKey, tab, false);
+            if (ok) panelOpens += 1;
+          } else {
+            await closePanelUnlocked(wKey);
+          }
+          return false;
+        }
+        await closePanelUnlocked(wKey);
         return false;
       }
-      await closePanel(wKey);
-      return false;
-    }
-    return openPanel(wKey);
+      const tab = resolveTargetTab(windowId);
+      if (!tab) return false;
+      const targetKey = windowId && windowId.trim() ? windowId : windowKeyOf(tab);
+      return mountWindowPanelUnlocked(targetKey, tab, false);
+    });
   }
 
   function isPopped(windowId?: string): boolean {
@@ -265,63 +331,59 @@ export function createEngine(host: Host) {
     return windowPanels.size > 0;
   }
 
-  async function popOut(windowId?: string): Promise<boolean> {
-    const tab = resolveTargetTab(windowId);
-    if (!tab) return false;
-    const wKey = windowId && windowId.trim() ? windowId : windowKeyOf(tab);
-    return mountWindowPanel(wKey, tab, true);
+  function popOut(windowId?: string): Promise<boolean> {
+    return enqueuePanelOp(async () => {
+      const tab = resolveTargetTab(windowId);
+      if (!tab) return false;
+      const wKey = windowId && windowId.trim() ? windowId : windowKeyOf(tab);
+      return mountWindowPanelUnlocked(wKey, tab, true);
+    });
   }
 
-  async function closePopped(windowId?: string): Promise<boolean> {
-    return closePanel(windowId);
+  function closePopped(windowId?: string, mountId?: number): Promise<boolean> {
+    return closePanel(windowId, mountId);
   }
 
-  async function dockBack(windowId?: string): Promise<boolean> {
-    const tab = resolveTargetTab(windowId);
-    if (!tab) return false;
-    const wKey = windowId && windowId.trim() ? windowId : windowKeyOf(tab);
-    const existing = windowPanels.get(wKey);
-    const ok = await mountWindowPanel(wKey, tab, false);
-    if (ok && existing?.popped) panelOpens += 1;
-    return ok;
+  function dockBack(windowId?: string): Promise<boolean> {
+    return enqueuePanelOp(async () => {
+      const tab = resolveTargetTab(windowId);
+      if (!tab) return false;
+      const wKey = windowId && windowId.trim() ? windowId : windowKeyOf(tab);
+      const existing = windowPanels.get(wKey);
+      const ok = await mountWindowPanelUnlocked(wKey, tab, false);
+      if (ok && existing?.popped) panelOpens += 1;
+      return ok;
+    });
   }
 
-  // Keep each open window's overlay slot keyed to that window's current active
-  // tab, and clean up mounts for windows that were closed.
-  async function syncWindowPanels(): Promise<void> {
-    if (windowPanels.size === 0) return;
-    if (syncingPanels) {
-      resyncPanels = true;
-      return;
-    }
-    syncingPanels = true;
-    try {
-      do {
-        resyncPanels = false;
-        const tabs = host.listTabs();
-        for (const [wKey, entry] of [...windowPanels.entries()]) {
-          const target =
-            wKey === DEFAULT_WINDOW
-              ? host.activeTab() ?? tabs.find((t) => t.active) ?? tabs[0] ?? null
-              : tabs.find((t) => t.windowId === wKey && t.active) ?? tabs.find((t) => t.windowId === wKey) ?? null;
-          if (!target) {
-            windowPanels.delete(wKey);
-            watchedBoosts.delete(wKey);
-            try {
-              await host.unregisterMount(entry.handle);
-            } catch {
-              // Ignore already-disposed mounts.
-            }
-            continue;
-          }
-          if (target.id !== entry.tabId) {
-            await mountWindowPanel(wKey, target, entry.popped);
-          }
+  // Keep each open window's slot keyed to that window's current active tab,
+  // and clean up mounts for windows that were closed.
+  function syncWindowPanels(): Promise<void> {
+    if (windowPanels.size === 0 && liveMounts.size === 0) return Promise.resolve();
+    return enqueuePanelOp(async () => {
+      const tabs = host.listTabs();
+      for (const [wKey, entry] of [...windowPanels.entries()]) {
+        const target =
+          wKey === DEFAULT_WINDOW
+            ? host.activeTab() ?? tabs.find((t) => t.active) ?? tabs[0] ?? null
+            : tabs.find((t) => t.windowId === wKey && t.active) ?? tabs.find((t) => t.windowId === wKey) ?? null;
+        if (!target) {
+          watchedBoosts.delete(wKey);
+          await unregisterPanelEntry(entry);
+          continue;
         }
-      } while (resyncPanels);
-    } finally {
-      syncingPanels = false;
-    }
+        if (target.id !== entry.tabId) {
+          await mountWindowPanelUnlocked(wKey, target, entry.popped);
+        }
+      }
+      // Sweep any detached mount not currently referenced by windowPanels.
+      const activeMountIds = new Set([...windowPanels.values()].map((entry) => entry.mountId));
+      for (const entry of [...liveMounts.values()]) {
+        if (!activeMountIds.has(entry.mountId)) {
+          await unregisterPanelEntry(entry);
+        }
+      }
+    });
   }
   let reloadTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingWatchBoostId: string | null = null;
@@ -709,9 +771,6 @@ export function createEngine(host: Host) {
     }
     applyAll();
     await startWatching();
-    if (!(await openPanel())) {
-      problems.push("The Boosts panel could not be opened. Use the Boosts: Toggle Panel command to retry.");
-    }
     return { boosts: list(), problems: [...problems] };
   }
 

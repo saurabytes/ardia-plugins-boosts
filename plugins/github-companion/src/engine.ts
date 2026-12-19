@@ -314,9 +314,6 @@ export function createEngine(host: Host) {
     } catch (secretError) {
       initProblems.push(`Keychain could not be read: ${errorText(secretError)}`);
     }
-    if (!(await openPanel())) {
-      initProblems.push("The GitHub Companion dock could not be registered.");
-    }
     problems = initProblems;
     if (tokenPresent) void refresh();
     else error = "Add a GitHub token below to load your pull requests.";

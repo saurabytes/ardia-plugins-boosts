@@ -88,7 +88,7 @@ function fakeHost(overrides: Partial<Host> = {}) {
   return { host, secrets, storage, docks, opened, calls };
 }
 
-test("init without a token shows the add-token state and opens the dock", async (t) => {
+test("init without a token shows the add-token state and keeps the dock closed", async (t) => {
   const fake = fakeHost();
   const engine = createEngine(fake.host);
   t.after(() => engine.stop());
@@ -96,7 +96,7 @@ test("init without a token shows the add-token state and opens the dock", async 
   const snap = engine.snapshot();
   assert.equal(snap.tokenPresent, false);
   assert.match(snap.error ?? "", /token/i);
-  assert.equal(fake.docks.size, 1);
+  assert.equal(fake.docks.size, 0);
 });
 
 test("refresh loads mine + review PRs with check rollups", async (t) => {
@@ -172,7 +172,10 @@ test("panel toggles through the runtime dock", async (t) => {
   const engine = createEngine(fake.host);
   t.after(() => engine.stop());
   await engine.init();
+  assert.equal(fake.docks.size, 0);
+  assert.equal(await engine.togglePanel(), true);
   assert.equal(fake.docks.size, 1);
+  assert.equal(engine.panelOpens(), 1);
   assert.equal(await engine.togglePanel(), false);
   assert.equal(fake.docks.size, 0);
   assert.equal(await engine.togglePanel(), true);

@@ -199,9 +199,6 @@ export function createEngine(host: Host) {
     await loadSettings();
     await ensureDir();
     await refresh();
-    if (!(await openPanel())) {
-      problems.push("Could not open the Clipper panel dock.");
-    }
     return { clips, problems: [...problems] };
   }
 

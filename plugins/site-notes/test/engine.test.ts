@@ -88,15 +88,14 @@ function fakeHost() {
   return { host, files, dirs, storage, docks, opened, openedTabs, notifications, watchCallbacks, tabs };
 }
 
-test("init defaults to configDir/site-notes, watches it, and opens the dock", async () => {
+test("init defaults to configDir/site-notes, watches it, and keeps the dock closed", async () => {
   const fake = fakeHost();
   const engine = createEngine(fake.host);
   const result = await engine.init();
   assert.equal(engine.dir(), "/cfg/site-notes");
   assert.ok(fake.dirs.has("/cfg/site-notes"));
-  assert.equal(fake.docks.size, 1);
-  assert.equal([...fake.docks.values()][0].id, "site-notes.dock");
-  assert.equal(engine.panelOpens(), 1);
+  assert.equal(fake.docks.size, 0);
+  assert.equal(engine.panelOpens(), 0);
   assert.equal(fake.watchCallbacks.size, 1);
   assert.deepEqual(result.problems, []);
 });
@@ -267,7 +266,11 @@ test("panel toggles closed and open with panelOpens counting", async () => {
   const fake = fakeHost();
   const engine = createEngine(fake.host);
   await engine.init();
-  assert.equal(engine.panelOpen(), true);
+  assert.equal(engine.panelOpen(), false);
+  assert.equal(engine.panelOpens(), 0);
+  assert.equal(await engine.togglePanel(), true);
+  assert.equal(fake.docks.size, 1);
+  assert.equal([...fake.docks.values()][0].id, "site-notes.dock");
   assert.equal(engine.panelOpens(), 1);
   assert.equal(await engine.togglePanel(), false);
   assert.equal(fake.docks.size, 0);

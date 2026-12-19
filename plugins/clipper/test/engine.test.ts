@@ -85,15 +85,14 @@ function fakeHost(options: { homeDir?: string | null } = {}) {
   return { host, files, dirs, storage, scripts, reloads, broadcasts, docks, opened, tabs };
 }
 
-test("init defaults to ~/Documents/Ardia Clips and opens the dock", async () => {
+test("init defaults to ~/Documents/Ardia Clips and keeps the dock closed", async () => {
   const fake = fakeHost();
   const engine = createEngine(fake.host);
   const result = await engine.init();
   assert.equal(engine.dir(), "/home/Documents/Ardia Clips");
   assert.ok(fake.dirs.has("/home/Documents/Ardia Clips"));
-  assert.equal(fake.docks.size, 1);
-  assert.equal([...fake.docks.values()][0].id, "clipper.dock");
-  assert.equal(engine.panelOpens(), 1);
+  assert.equal(fake.docks.size, 0);
+  assert.equal(engine.panelOpens(), 0);
   assert.deepEqual(result.problems, []);
 });
 
@@ -205,7 +204,13 @@ test("panel toggles closed and open with panelOpens counting", async () => {
   const fake = fakeHost();
   const engine = createEngine(fake.host);
   await engine.init();
+  assert.equal(engine.panelOpen(), false);
+  assert.equal(engine.panelOpens(), 0);
+
+  assert.equal(await engine.togglePanel(), true);
   assert.equal(engine.panelOpen(), true);
+  assert.equal(fake.docks.size, 1);
+  assert.equal([...fake.docks.values()][0].id, "clipper.dock");
   assert.equal(engine.panelOpens(), 1);
 
   assert.equal(await engine.togglePanel(), false);

@@ -33,5 +33,5 @@
   "main": "src/main.ts",
   "manifest": 3,
   "name": "GitHub Companion",
-  "version": "0.1.2"
+  "version": "0.1.3"
 }
