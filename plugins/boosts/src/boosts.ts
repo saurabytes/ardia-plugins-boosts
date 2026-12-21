@@ -676,8 +676,8 @@ export function sanitizeBoost(raw: unknown, css: string, js: string, fallbackId:
     js: js.slice(0, LIMITS.MAX_CODE_CHARS),
     runAt,
     world: data.world === "MAIN" ? "MAIN" : "ISOLATED",
-    createdAt: clampInt(data.createdAt, 0, Number.MAX_SAFE_INTEGER, Date.now()),
-    updatedAt: clampInt(data.updatedAt, 0, Number.MAX_SAFE_INTEGER, Date.now()),
+    createdAt: clampInt(data.createdAt, 0, Number.MAX_SAFE_INTEGER, 0),
+    updatedAt: clampInt(data.updatedAt, 0, Number.MAX_SAFE_INTEGER, 0),
   };
 }
 

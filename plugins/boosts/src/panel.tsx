@@ -193,6 +193,11 @@ export default function BoostsPanel(
   // own active tab so multiple windows can inspect different websites at once.
   const diagRef = cx.useRef<{ activeUrl: string; tabs: number }>({ activeUrl: "", tabs: -1 });
   const detectTab = (): TabLike | null => {
+    const direct = active() as TabLike | null;
+    if (direct && (!windowId || windowId === "__default__" || direct.windowId === windowId)) {
+      diagRef.current = { activeUrl: direct.url ?? "", tabs: -1 };
+      return direct;
+    }
     const all = ((list() as TabLike[]) ?? []).filter((entry) => entry && entry.url);
     if (windowId && windowId !== "__default__") {
       const inWindow = all.filter((entry) => entry.windowId === windowId);
@@ -207,21 +212,29 @@ export default function BoostsPanel(
         return inWindow[0];
       }
     }
-    const direct = active() as TabLike | null;
-    if (direct && (!windowId || windowId === "__default__" || direct.windowId === windowId)) {
-      diagRef.current = { activeUrl: direct.url ?? "", tabs: -1 };
-      return direct;
-    }
     diagRef.current = { activeUrl: "", tabs: all.length };
     const actives = all.filter((entry) => entry.active);
     const pool = actives.length > 0 ? actives : all;
     pool.sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0));
     return pool[0] ?? null;
   };
-  const [tab, setTab] = cx.useState<TabLike | null>(() => detectTab());
-  const [diag, setDiag] = cx.useState<string>(() =>
+  const [tab, setTabState] = cx.useState<TabLike | null>(() => detectTab());
+  const tabRef = cx.useRef<TabLike | null>(tab);
+  const setTabIfChanged = (next: TabLike | null) => {
+    const prev = tabRef.current;
+    if (prev?.id === next?.id && prev?.url === next?.url && prev?.title === next?.title) return;
+    tabRef.current = next;
+    setTabState(next);
+  };
+  const [diag, setDiagState] = cx.useState<string>(() =>
     diagRef.current.tabs >= 0 ? `active tab: none reported · ${diagRef.current.tabs} tabs seen` : `active tab: ${diagRef.current.activeUrl || "(empty URL)"}`,
   );
+  const diagStrRef = cx.useRef<string>(diag);
+  const setDiagIfChanged = (next: string) => {
+    if (diagStrRef.current === next) return;
+    diagStrRef.current = next;
+    setDiagState(next);
+  };
   const [selectedId, setSelectedId] = cx.useState<string>("");
   const [selectedRule, setSelectedRule] = cx.useState<number>(-1);
   const [search, setSearch] = cx.useState<string>("");
@@ -366,7 +379,7 @@ export default function BoostsPanel(
     boostsJson.current = JSON.stringify(list);
     setBoosts(list);
     const currentTab = detectTab();
-    setTab(currentTab);
+    setTabIfChanged(currentTab);
     const pending = engine.pendingPick();
     setPicking(pending ? pending.mode : null);
     if (!keepSelection || !list.some((boost) => boost.id === selectedRef.current)) {
@@ -419,7 +432,7 @@ export default function BoostsPanel(
   // re-established whenever the poll tick goes stale. Handlers from older
   // generations no-op via the generation guard.
   const ensureWired = () => {
-    if (wired.current && Date.now() - lastTick.current < 4500) return;
+    if (wired.current && Date.now() - lastTick.current < 15000) return;
     wired.current = true;
     lastTick.current = Date.now();
     wiringGen.current += 1;
@@ -429,10 +442,18 @@ export default function BoostsPanel(
     void engine
       .refresh()
       .then((list) => {
+        if (gen !== wiringGen.current) return;
+        if (mountId !== undefined && !engine.isMountLive(mountId)) {
+          cleanupTimers();
+          return;
+        }
         setWatchModeState(engine.watchMode());
         refreshList(list, false);
       })
-      .catch((error) => say(errorText(error), "error"));
+      .catch((error) => {
+        if (gen !== wiringGen.current) return;
+        say(errorText(error), "error");
+      });
     setDirDraft(engine.dir());
     activeChanged.on(() => {
       if (gen !== wiringGen.current) return;
@@ -441,7 +462,7 @@ export default function BoostsPanel(
         return;
       }
       const next = detectTab();
-      setTab(next);
+      setTabIfChanged(next);
       if (next && isWebUrl(next.url)) {
         const primary = primaryBoostForUrl(engine.list(), next.url);
         if (primary) selectBoost(primary);
@@ -453,7 +474,7 @@ export default function BoostsPanel(
         cleanupTimers();
         return;
       }
-      setTab(detectTab());
+      setTabIfChanged(detectTab());
     });
     const handlePickApplied = (payload: { mode?: string; boostId?: string }) => {
       if (gen !== wiringGen.current) return;
@@ -502,7 +523,7 @@ export default function BoostsPanel(
       }
     });
     // Fast targeted watch tick while the panel is open: checks only the
-    // active site's boost folder every 350ms so styles.css edits apply live
+    // active site's boost folder every 500ms so styles.css edits apply live
     // without a page reload even if an editor uses atomic temp-file saves.
     watchIntervalId.current = setInterval(() => {
       if (gen !== wiringGen.current) return;
@@ -517,18 +538,19 @@ export default function BoostsPanel(
       void engine
         .syncBoost(targetId)
         .then((res) => {
+          if (gen !== wiringGen.current) return;
           if (res.changed) {
             refreshList(engine.list());
           }
           announceLiveUpdate();
         })
         .catch(() => {
-          // Folder may have been removed; the 2s full refresh reconciles it.
+          // Folder may have been removed; the background refresh reconciles it.
         })
         .finally(() => {
           watchBusyRef.current = false;
         });
-    }, 350);
+    }, 500);
     intervalId.current = setInterval(() => {
       if (gen !== wiringGen.current) return;
       if (mountId !== undefined && !engine.isMountLive(mountId)) {
@@ -538,15 +560,20 @@ export default function BoostsPanel(
       lastTick.current = Date.now();
       const runner = engine.watchMode() ? engine.refresh() : Promise.resolve(engine.list());
       void runner.then((list) => {
+        if (gen !== wiringGen.current) return;
+        if (mountId !== undefined && !engine.isMountLive(mountId)) {
+          cleanupTimers();
+          return;
+        }
         if (JSON.stringify(list) !== boostsJson.current) refreshList(list);
         announceLiveUpdate();
         const currentTab = detectTab();
-        setTab((previous) => (previous?.url === currentTab?.url && previous?.id === currentTab?.id ? previous : currentTab));
+        setTabIfChanged(currentTab);
         const nextDiag =
           diagRef.current.tabs >= 0 ? `active tab: none reported · ${diagRef.current.tabs} tabs seen` : `active tab: ${diagRef.current.activeUrl || "(empty URL)"}`;
-        setDiag((previous) => (previous === nextDiag ? previous : nextDiag));
+        setDiagIfChanged(nextDiag);
       });
-    }, 2000);
+    }, 3000);
   };
   if (!dismissed && (mountId === undefined || engine.isMountLive(mountId))) ensureWired();
 

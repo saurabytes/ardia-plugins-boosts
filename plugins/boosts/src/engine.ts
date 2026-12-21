@@ -181,17 +181,18 @@ export function createEngine(host: Host) {
   }
 
   function resolveTargetTab(windowId?: string): TabLike | null {
+    const direct = host.activeTab();
     const tabs = host.listTabs();
     if (windowId && windowId !== DEFAULT_WINDOW) {
+      // In multi-space windows, multiple spaces can each report an active tab;
+      // prefer the focused active tab whenever it belongs to this window.
+      if (direct && direct.windowId === windowId) return direct;
       const inWindow = tabs.filter((t) => t.windowId === windowId);
       const activeInWindow = inWindow.find((t) => t.active);
       if (activeInWindow) return activeInWindow;
       if (inWindow.length > 0) return inWindow[0];
-      const current = host.activeTab();
-      if (current && current.windowId === windowId) return current;
       return null;
     }
-    const direct = host.activeTab();
     if (direct) return direct;
     return tabs.find((t) => t.active) ?? tabs[0] ?? null;
   }
@@ -362,12 +363,15 @@ export function createEngine(host: Host) {
   function syncWindowPanels(): Promise<void> {
     if (windowPanels.size === 0 && liveMounts.size === 0) return Promise.resolve();
     return enqueuePanelOp(async () => {
+      const direct = host.activeTab();
       const tabs = host.listTabs();
       for (const [wKey, entry] of [...windowPanels.entries()]) {
         const target =
           wKey === DEFAULT_WINDOW
-            ? host.activeTab() ?? tabs.find((t) => t.active) ?? tabs[0] ?? null
-            : tabs.find((t) => t.windowId === wKey && t.active) ?? tabs.find((t) => t.windowId === wKey) ?? null;
+            ? direct ?? tabs.find((t) => t.active) ?? tabs[0] ?? null
+            : direct && direct.windowId === wKey
+              ? direct
+              : tabs.find((t) => t.windowId === wKey && t.active) ?? tabs.find((t) => t.windowId === wKey) ?? null;
         if (!target) {
           watchedBoosts.delete(wKey);
           await unregisterPanelEntry(entry);
@@ -391,6 +395,7 @@ export function createEngine(host: Host) {
   let writing = false;
   const diskSnapshot = new Map<string, { json: string; css: string; js: string }>();
   const appliedSignatures = new Map<string, string>();
+  const appliedChromeSites = new Set<string>();
   const registeredStyleMatches = new Map<string, string>();
   const appliedCss = new Map<string, string>();
   const appliedJs = new Map<string, string>();
@@ -563,17 +568,23 @@ export function createEngine(host: Host) {
     } catch (error) {
       errors.push(`${boost.name}: ${errorText(error)}`);
     }
+    const scriptErrorsStart = errors.length;
     const spec = active ? themeSpecFor(boost) : null;
     for (const site of boostHosts(boost)) {
       const nextSpec = spec ?? fallbackSiteThemeSpec(boost.id, site);
+      if (nextSpec === null && !appliedChromeSites.has(site)) continue;
       try {
         host.applyForSite(site, nextSpec);
+        if (nextSpec) appliedChromeSites.add(site);
+        else appliedChromeSites.delete(site);
       } catch (error) {
         errors.push(`${boost.name} chrome tint: ${errorText(error)}`);
         break;
       }
     }
-    if (errors.length === 0) {
+    // Always record signature when style/script injection succeeded so a
+    // best-effort chrome tint error can never trigger repeated re-application.
+    if (scriptErrorsStart === 0) {
       appliedSignatures.set(boost.id, signature);
       appliedCss.set(boost.id, nextCss);
       appliedJs.set(boost.id, nextJs);
@@ -853,8 +864,11 @@ export function createEngine(host: Host) {
     if (boost) {
       for (const site of boostHosts(boost)) {
         const nextSpec = fallbackSiteThemeSpec(boostId, site);
+        if (nextSpec === null && !appliedChromeSites.has(site)) continue;
         try {
           host.applyForSite(site, nextSpec);
+          if (nextSpec) appliedChromeSites.add(site);
+          else appliedChromeSites.delete(site);
         } catch {
           // Tint cleanup is best-effort.
         }
@@ -957,7 +971,11 @@ export function createEngine(host: Host) {
     if (watchMode) await startWatching();
     else {
       if (watchId !== null) {
-        host.unwatch(watchId);
+        try {
+          host.unwatch(watchId);
+        } catch {
+          // Ignore stale watch handles.
+        }
         watchId = null;
       }
       stopSubWatches();

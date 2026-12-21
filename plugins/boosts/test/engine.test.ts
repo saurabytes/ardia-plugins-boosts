@@ -753,3 +753,64 @@ test("startWatching tolerates unwatch throwing", async () => {
   };
   await assert.doesNotReject(() => engine.setDir("/cfg/boosts"));
 });
+
+test("applyForSite errors do not cause repeated style re-registration on refresh, and untinted boosts skip applyForSite", async () => {
+  const fake = fakeHost();
+  let applySiteCalls = 0;
+  let registerStyleCalls = 0;
+  const origRegister = fake.host.registerStyle;
+  fake.host.registerStyle = (style) => {
+    registerStyleCalls += 1;
+    return origRegister(style);
+  };
+  fake.host.applyForSite = () => {
+    applySiteCalls += 1;
+    throw new Error("theme capability unavailable");
+  };
+
+  const engine = createEngine(fake.host);
+  await engine.init();
+
+  // Untinted boost should not call applyForSite at all.
+  const b1 = await engine.newBoostForUrl("https://example.com/");
+  await engine.upsert({ ...b1, css: "h1 { color: red; }", tintChrome: false });
+  assert.equal(applySiteCalls, 0);
+  const callsAfterCreate = registerStyleCalls;
+
+  // Tinted boost whose applyForSite throws should still record its signature
+  // so subsequent refresh() polls do not re-register styles endlessly.
+  await engine.upsert({ ...b1, css: "h1 { color: blue; }", tint: "#e6eefc", tintChrome: true });
+  const callsAfterTint = registerStyleCalls;
+  assert.equal(applySiteCalls, 1);
+  assert.ok(callsAfterTint >= callsAfterCreate);
+
+  await engine.refresh();
+  await engine.refresh();
+  assert.equal(registerStyleCalls, callsAfterTint);
+  assert.equal(applySiteCalls, 1);
+});
+
+test("multi-space windows prefer host.activeTab() over another space's active tab", async () => {
+  const fake = fakeHost();
+  // Simulate a second Space in the same window that also has active: true.
+  fake.tabs.unshift({
+    id: "tab-space-a",
+    windowId: "win-1",
+    url: "https://space-a.example/",
+    title: "Space A",
+    favicon: null,
+    active: true,
+  });
+  // host.activeTab() points to tab-1 (index 1 after unshift).
+  fake.setActiveTabIndex(1);
+
+  const engine = createEngine(fake.host);
+  await engine.init();
+  assert.equal(await engine.openPanel(), true);
+  assert.equal([...fake.slots.values()][0].key, "tab-1");
+
+  // syncWindowPanels should keep the mount on tab-1, NOT bounce to tab-space-a.
+  await engine.syncWindowPanels();
+  assert.equal(fake.slots.size, 1);
+  assert.equal([...fake.slots.values()][0].key, "tab-1");
+});
