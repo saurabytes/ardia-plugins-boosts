@@ -1,10 +1,9 @@
 // Boosts engine: file-backed boost storage, registration with Ardia's page
-// script/style host, picker orchestration, and Arc import. All host access
-// goes through the Host interface so the engine is testable with a fake host.
+// script/style host, and picker orchestration. All host access goes through
+// the Host interface so the engine is testable with a fake host.
 
 import {
   LIMITS,
-  arcImportBoost,
   boostHosts,
   boostsForUrl,
   defaultBoost,
@@ -135,12 +134,6 @@ export interface LiveUpdate {
   kind: "css" | "js" | "both";
   files: ("boost.json" | "styles.css" | "script.js")[];
   at: number;
-}
-
-export interface ImportResult {
-  imported: string[];
-  skipped: string[];
-  error?: string;
 }
 
 const SETTINGS_KEY = "boosts.settings.v1";
@@ -1573,104 +1566,6 @@ export function createEngine(host: Host) {
     return path;
   }
 
-  async function importFromArc(sourceDir?: string): Promise<ImportResult> {
-    const customDir = typeof sourceDir === "string" ? sourceDir.trim().replace(/\/$/, "") : "";
-    let arcDir: string;
-    if (customDir) {
-      arcDir = customDir;
-    } else {
-      const home = host.paths().homeDir;
-      if (!home) return { imported: [], skipped: [], error: "Could not find your home folder." };
-      arcDir = `${home}/Library/Application Support/Arc/boosts`;
-    }
-    let dirExists = false;
-    try {
-      dirExists = await host.exists(arcDir);
-    } catch (error) {
-      return {
-        imported: [],
-        skipped: [],
-        error: `Could not access ${arcDir}: ${errorText(error)}`,
-      };
-    }
-    if (!dirExists) {
-      if (customDir) {
-        return { imported: [], skipped: [], error: `Folder not found: ${arcDir}` };
-      }
-      return {
-        imported: [],
-        skipped: [],
-        error:
-          "~/Library/Application Support/Arc/boosts wasn't found. Arc Boosts 2.0 stores boosts in Arc's Firestore DB — run `node scripts/import-arc-boosts.mjs` to extract them into ~/.config/ardia/boosts.",
-      };
-    }
-    const imported: string[] = [];
-    const skipped: string[] = [];
-    let entries: { name: string; kind: string }[] = [];
-    try {
-      entries = await host.readDir(arcDir);
-    } catch (error) {
-      return { imported: [], skipped: [], error: errorText(error) };
-    }
-    for (const entry of entries) {
-      if (entry.name.startsWith(".")) continue;
-      const folder = `${arcDir}/${entry.name}`;
-      const manifestText = await readOptional(`${folder}/manifest.json`);
-      if (!manifestText) {
-        skipped.push(`${entry.name}: missing manifest.json`);
-        continue;
-      }
-      let manifest: unknown;
-      try {
-        manifest = JSON.parse(manifestText);
-      } catch {
-        skipped.push(`${entry.name}: manifest.json is not valid JSON`);
-        continue;
-      }
-      const files: Record<string, string> = {};
-      const scripts = (manifest as Record<string, unknown>).content_scripts;
-      if (Array.isArray(scripts)) {
-        for (const script of scripts) {
-          if (!script || typeof script !== "object") continue;
-          const record = script as Record<string, unknown>;
-          for (const key of ["css", "js"] as const) {
-            const list = record[key];
-            if (!Array.isArray(list)) continue;
-            for (const file of list) {
-              if (typeof file === "string") files[file] = await readOptional(`${folder}/${file}`);
-            }
-          }
-        }
-      }
-      const taken = new Set(boosts.map((boost) => boost.id));
-      const boost = arcImportBoost(manifest, files, taken, Math.random().toString(36).slice(2, 6), Date.now());
-      if (!boost) {
-        skipped.push(`${entry.name}: no usable site pattern`);
-        continue;
-      }
-      const duplicateBoost = boosts.some(
-        (existing) =>
-          existing.name === boost.name &&
-          existing.matches.join("|") === boost.matches.join("|"),
-      );
-      if (duplicateBoost) {
-        skipped.push(`${boost.name}: already imported`);
-        continue;
-      }
-      if (boosts.length >= LIMITS.MAX_BOOSTS) {
-        skipped.push(`${boost.name}: boost limit reached`);
-        continue;
-      }
-      try {
-        await upsert(boost);
-        imported.push(boost.name);
-      } catch (error) {
-        skipped.push(`${boost.name}: ${errorText(error)}`);
-      }
-    }
-    return { imported, skipped };
-  }
-
   return {
     init,
     refresh,
@@ -1711,7 +1606,6 @@ export function createEngine(host: Host) {
     reloadBoost,
     syncBoost,
     ensureBoostFile,
-    importFromArc,
     isMountLive: (mountId: number) => liveMounts.has(mountId),
     openPanel,
     closePanel,

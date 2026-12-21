@@ -10,7 +10,7 @@ Requires a manifest-3-capable Ardia build (commands are reliable on 0.2.51-night
 
 1. Copy this `boosts` folder to `~/.config/ardia/plugins/boosts` (or run `ardia plugins install ./boosts` if you use the Ardia CLI).
 2. In Ardia, open **Settings › Plugins**, find **Boosts**, and turn it on.
-3. Review **What it gets**. Boosts declares page-scripts access because a boost can target any site *you* choose — the plugin only registers styles/scripts for sites you explicitly boost, plus the element picker while you are zapping or styling. It also declares filesystem access (to read/write your boost files and import from Arc), tabs/browser (to find and reload the active tab), clipboard (paste/copy CSS), and the `open` program (to open files and folders in your editor/Finder). Everything stays local; the plugin makes no network requests.
+3. Review **What it gets**. Boosts declares page-scripts access because a boost can target any site *you* choose — the plugin only registers styles/scripts for sites you explicitly boost, plus the element picker while you are zapping or styling. It also declares filesystem access (to read/write your boost files), tabs/browser (to find and reload the active tab), clipboard (paste/copy CSS), and the `open` program (to open files and folders in your editor/Finder). Everything stays local; the plugin makes no network requests.
 4. Open the **Boosts** dock (right edge), or use the command bar: “Boosts: New Boost for This Site”.
 
 Two example boosts (Wikipedia reading, YouTube focus) are seeded **disabled** on first run so you can see the file format without anything changing.
@@ -35,7 +35,7 @@ CSS changes apply live to open tabs. JavaScript and the picker need one tab relo
 
 ## Files and maintenance
 
-Default boosts folder: `~/.config/ardia/boosts/`. Change it in the panel's **Folder & import** section — point it at a git checkout if you want versioned boosts. Layout:
+Default boosts folder: `~/.config/ardia/boosts/`. Change it in the panel's **Folder** section — point it at a git checkout if you want versioned boosts. Layout:
 
 ```
 boosts/
@@ -49,12 +49,6 @@ boosts/
 - Site patterns are Chrome-style match patterns: `*://*.example.com/*` (domain + subdomains), `*://example.com/*` (exact host), `https://example.com/docs/*` (path-scoped).
 - Limits: 24 boosts (Ardia caps a plugin at 32 styles + 32 scripts), 64 zaps and 32 rules per boost, 60k chars of CSS/JS per boost.
 
-## Import from Arc
-
-**Import from Arc** reads code Boosts from `~/Library/Application Support/Arc/boosts/` (each is an unpacked extension: `manifest.json` + CSS/JS files) and converts them into boost folders, skipping duplicates. Arc stops working on **December 22, 2026**, so import while the files are handy — they stay on disk afterward either way.
-
-Arc Boosts made only with the simple editor (zap/font/color/zoom, no code) live in Arc's sync database, not in files, so they cannot be imported automatically; recreate those with the panel controls (they take seconds). Arc's color palettes and `--arc-*` variables don't convert; plain CSS/JS does.
-
 ## Troubleshooting
 
 - **Boost didn't apply**: check the boost is On, “All off” is off, and the pattern matches the tab (subdomains toggle). For JS, reload the tab.
@@ -66,7 +60,7 @@ Arc Boosts made only with the simple editor (zap/font/color/zoom, no code) live 
 ## Development
 
 ```
-node --test test/boosts.test.ts test/engine.test.ts   # 25 tests: CSS generation, patterns, engine, Arc import
+node --test test/boosts.test.ts test/engine.test.ts   # unit tests: CSS generation, patterns, engine
 python3 ../tools/validate-boosts.py                    # manifest checks against Ardia's rules
 ```
 

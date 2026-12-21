@@ -248,7 +248,6 @@ export default function BoostsPanel(
   const [selectedRule, setSelectedRule] = cx.useState<number>(-1);
   const [search, setSearch] = cx.useState<string>("");
   const [status, setStatus] = cx.useState<Status>({ text: "", kind: "info" });
-  const [importNote, setImportNote] = cx.useState<Status | null>(null);
   const [picking, setPickingState] = cx.useState<"zap" | "style" | "copy" | null>(null);
   const pickingRef = cx.useRef<"zap" | "style" | "copy" | null>(picking);
   const setPicking = (next: "zap" | "style" | "copy" | null) => {
@@ -1313,7 +1312,7 @@ export default function BoostsPanel(
             {filtered.length === 0 ? (
               <Card>
                 <div class="text-xs text-muted w-full">
-                  {search.trim() ? "No boosts match that filter." : "No boosts yet. Boost this site above, or import your Arc Boosts below."}
+                  {search.trim() ? "No boosts match that filter." : "No boosts yet. Boost this site above to get started."}
                 </div>
               </Card>
             ) : null}
@@ -1353,7 +1352,7 @@ export default function BoostsPanel(
       </div>
 
       <div class="flex flex-col gap-2 w-full">
-        <SectionTitle title="Folder & import" hint="plain files, git-friendly" />
+        <SectionTitle title="Folder" hint="plain files, git-friendly" />
         <Card>
           <div class="text-xs font-mono text-muted truncate">{engine.dir()}</div>
           <div class="text-xs text-muted w-full">
@@ -1364,38 +1363,6 @@ export default function BoostsPanel(
               label="Open folder"
               onClick={() => {
                 void realHost.openPath(engine.dir()).catch((error) => say(errorText(error), "error"));
-              }}
-            />
-            <Btn
-              label="Import from Arc"
-              primary
-              onClick={() => {
-                setImportNote({ text: "Reading Arc boosts…", kind: "info" });
-                say("Reading Arc boosts…", "info");
-                void engine
-                  .importFromArc()
-                  .then((result) => {
-                    refreshList(engine.list(), false);
-                    if (result.error) {
-                      setImportNote({ text: result.error, kind: "error" });
-                      say(result.error, "error");
-                    } else if (result.imported.length === 0 && result.skipped.length === 0) {
-                      const msg = "No Arc boosts found to import.";
-                      setImportNote({ text: msg, kind: "info" });
-                      say(msg, "info");
-                    } else {
-                      const msg = `Imported ${result.imported.length} Arc boost${result.imported.length === 1 ? "" : "s"}${
-                        result.skipped.length > 0 ? ` · skipped ${result.skipped.length}` : ""
-                      }.`;
-                      setImportNote({ text: msg, kind: "ok" });
-                      say(msg);
-                    }
-                  })
-                  .catch((error) => {
-                    const msg = errorText(error);
-                    setImportNote({ text: msg, kind: "error" });
-                    say(msg, "error");
-                  });
               }}
             />
             <Btn
@@ -1412,12 +1379,6 @@ export default function BoostsPanel(
               }}
             />
           </div>
-          {importNote ? (
-            <div class="flex flex-row items-center gap-2">
-              <div class={`size-2 rounded-full shrink-0 ${importNote.kind === "error" ? "bg-danger" : importNote.kind === "info" ? "bg-accent" : "bg-success"}`} />
-              <div class={`text-xs ${importNote.kind === "error" ? "text-danger" : "text-muted"}`}>{importNote.text}</div>
-            </div>
-          ) : null}
           <TextInput
             value={dirDraft}
             placeholder="Custom boosts folder path (e.g. a git checkout)"
@@ -1432,9 +1393,6 @@ export default function BoostsPanel(
                 .catch((error) => say(errorText(error), "error"));
             }}
           />
-          <div class="text-xs text-muted w-full">
-            Arc import reads legacy unpacked Boosts from ~/Library/Application Support/Arc/boosts. For modern Arc Boosts 2.0 stored in Arc's local Firestore DB, run: node scripts/import-arc-boosts.mjs (writes to ~/.config/ardia/boosts).
-          </div>
           {engine.problems().map((problem) => (
             <div key={problem} class="flex flex-row items-center gap-2">
               <div class="size-2 rounded-full bg-danger shrink-0" />

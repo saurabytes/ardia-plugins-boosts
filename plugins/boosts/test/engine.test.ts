@@ -4,7 +4,7 @@ import { createEngine, type Host, type ScriptRegistration, type SplitLike, type 
 
 function fakeHost() {
   const files = new Map<string, string>();
-  const dirs = new Set<string>(["/cfg", "/home", "/home/Library/Application Support/Arc/boosts"]);
+  const dirs = new Set<string>(["/cfg", "/home"]);
   const storage = new Map<string, unknown>();
   const styles = new Map<string, StyleRegistration>();
   const scripts = new Map<string, ScriptRegistration>();
@@ -345,34 +345,6 @@ test("kill switch unregisters everything until turned back off", async () => {
   assert.equal(fake.styles.size, 0);
   await engine.setAllOff(false);
   assert.equal(fake.styles.size, 1);
-});
-
-test("Arc import reads extension folders and dedupes", async () => {
-  const fake = fakeHost();
-  const arcFolder = "/home/Library/Application Support/Arc/boosts/abc123";
-  fake.dirs.add(arcFolder);
-  fake.files.set(
-    `${arcFolder}/manifest.json`,
-    JSON.stringify({
-      name: "Calm Example",
-      content_scripts: [{ matches: ["https://example.com/*"], css: ["styles.css"], js: ["script.js"] }],
-    }),
-  );
-  fake.files.set(`${arcFolder}/styles.css`, "body { background: #fafafa; }");
-  fake.files.set(`${arcFolder}/script.js`, "console.log('arc');");
-
-  const engine = createEngine(fake.host);
-  await engine.init();
-  const first = await engine.importFromArc();
-  assert.deepEqual(first.imported, ["Calm Example"]);
-  const imported = engine.list().find((boost) => boost.name === "Calm Example");
-  assert.ok(imported);
-  assert.match(imported.css, /#fafafa/);
-  assert.match(imported.js, /console\.log/);
-
-  const second = await engine.importFromArc();
-  assert.deepEqual(second.imported, []);
-  assert.match(second.skipped[0], /already imported/);
 });
 
 test("panel stays closed on init and toggles open and closed on demand", async () => {
@@ -778,53 +750,6 @@ test("ensureBoostFile creates missing file, preserves existing, and wraps exists
     throw new Error("permission denied");
   };
   await assert.rejects(() => engine.ensureBoostFile("my-boost", "script.js"), /Could not check script\.js: permission denied/);
-});
-
-test("importFromArc handles custom sourceDir, errors, missing manifests, and partial failures", async () => {
-  const fake = fakeHost();
-  const engine = createEngine(fake.host);
-  await engine.init();
-
-  // Default folder missing -> helpful Firestore DB hint
-  fake.dirs.delete("/home/Library/Application Support/Arc/boosts");
-  const missingDefault = await engine.importFromArc();
-  assert.match(missingDefault.error ?? "", /import-arc-boosts\.mjs/);
-
-  // Custom sourceDir missing
-  const missingCustom = await engine.importFromArc("/custom/missing");
-  assert.match(missingCustom.error ?? "", /Folder not found: \/custom\/missing/);
-
-  // Custom sourceDir exists with valid boost, missing manifest, hidden dir, and failing write
-  fake.dirs.add("/custom/arc");
-  fake.dirs.add("/custom/arc/.hidden");
-  fake.dirs.add("/custom/arc/no-manifest");
-  fake.dirs.add("/custom/arc/good-boost");
-  fake.dirs.add("/custom/arc/bad-write");
-  fake.files.set(
-    "/custom/arc/good-boost/manifest.json",
-    JSON.stringify({ name: "Good Boost", content_scripts: [{ matches: ["https://good.example/*"] }] }),
-  );
-  fake.files.set(
-    "/custom/arc/bad-write/manifest.json",
-    JSON.stringify({ name: "Bad Write", content_scripts: [{ matches: ["https://bad.example/*"] }] }),
-  );
-  const origWrite = fake.host.writeText;
-  fake.host.writeText = async (path, text) => {
-    if (path.includes("bad-write")) throw new Error("disk full");
-    await origWrite(path, text);
-  };
-  const result = await engine.importFromArc("/custom/arc");
-  assert.deepEqual(result.imported, ["Good Boost"]);
-  assert.ok(result.skipped.some((s) => s.includes("no-manifest: missing manifest.json")));
-  assert.ok(result.skipped.some((s) => s.includes("Bad Write: disk full")));
-  assert.ok(!result.skipped.some((s) => s.includes(".hidden")));
-
-  // exists() throws -> returns clean error string
-  fake.host.exists = async () => {
-    throw new Error("sandbox denied");
-  };
-  const denied = await engine.importFromArc();
-  assert.match(denied.error ?? "", /sandbox denied/);
 });
 
 test("startPick registers all boost match patterns and cleans up on reload failure", async () => {

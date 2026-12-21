@@ -3,9 +3,7 @@ import test from "node:test";
 import {
   LIMITS,
   applyPreset,
-  arcImportBoost,
   boostsForUrl,
-  convertArcPattern,
   defaultBoost,
   fontSizeDeclaration,
   generateCss,
@@ -241,33 +239,6 @@ test("luminance drives readable text color", () => {
   assert.ok(luminance("#ffffff") > luminance("#000000"));
   assert.equal(readableTextOn("#f7f1e3"), "#14181d");
   assert.equal(readableTextOn("#14181d"), "#f5f7fa");
-});
-
-test("Arc import converts manifests and patterns", () => {
-  assert.equal(convertArcPattern("<all_urls>"), "*://*/*");
-  assert.equal(convertArcPattern("https://example.com"), "https://example.com/*");
-  const boost = arcImportBoost(
-    {
-      name: "Calm GitHub",
-      content_scripts: [
-        {
-          matches: ["https://github.com/*"],
-          css: ["styles.css"],
-          js: ["script.js"],
-        },
-      ],
-    },
-    { "styles.css": "body { background: #fff; }", "script.js": "console.log(1);" },
-    new Set(),
-    "ab12",
-    123,
-  );
-  assert.ok(boost);
-  assert.equal(boost.name, "Calm GitHub");
-  assert.deepEqual(boost.matches, ["https://github.com/*"]);
-  assert.match(boost.css, /background: #fff/);
-  assert.match(boost.js, /console\.log/);
-  assert.equal(arcImportBoost({ content_scripts: [] }, {}, new Set(), "x", 0), null);
 });
 
 test("parseDeclarationLines keeps plain declarations, drops junk", () => {
