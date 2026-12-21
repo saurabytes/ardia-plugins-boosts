@@ -362,6 +362,14 @@ export function createEngine(host: Host) {
   // and clean up mounts for windows that were closed.
   function syncWindowPanels(): Promise<void> {
     if (windowPanels.size === 0 && liveMounts.size === 0) return Promise.resolve();
+    // Fast path: single open panel whose window's active tab hasn't changed.
+    if (windowPanels.size === 1 && liveMounts.size === 1) {
+      const only = [...windowPanels.values()][0];
+      const direct = host.activeTab();
+      if (direct && direct.id === only.tabId && windowKeyOf(direct) === only.windowId) {
+        return Promise.resolve();
+      }
+    }
     return enqueuePanelOp(async () => {
       const direct = host.activeTab();
       const tabs = host.listTabs();
@@ -485,6 +493,7 @@ export function createEngine(host: Host) {
 
   type PickAppliedEvent = { mode: "zap" | "style" | "copy"; boostId: string };
   const pickAppliedListeners = new Set<(event: PickAppliedEvent) => void>();
+  const boostsChangedListeners = new Set<() => void>();
 
   function onPickApplied(listener: (event: PickAppliedEvent) => void): () => void {
     pickAppliedListeners.add(listener);
@@ -499,6 +508,23 @@ export function createEngine(host: Host) {
         listener(event);
       } catch {
         // Listener failure should not break picker flow.
+      }
+    }
+  }
+
+  function onBoostsChanged(listener: () => void): () => void {
+    boostsChangedListeners.add(listener);
+    return () => {
+      boostsChangedListeners.delete(listener);
+    };
+  }
+
+  function notifyBoostsChanged(): void {
+    for (const listener of [...boostsChangedListeners]) {
+      try {
+        listener();
+      } catch {
+        // Listener failure should not break engine updates.
       }
     }
   }
@@ -794,6 +820,7 @@ export function createEngine(host: Host) {
     else boosts.push(updated);
     boosts.sort((a, b) => a.name.localeCompare(b.name));
     applyBoost(updated, "external", changedFiles);
+    notifyBoostsChanged();
     const active = updated.enabled && !settings.allOff;
     const nextCss = active ? generateCss(updated) : "";
     const nextJs = active ? generateJs(updated) : "";
@@ -828,9 +855,11 @@ export function createEngine(host: Host) {
   }
 
   async function refresh(): Promise<Boost[]> {
+    const before = JSON.stringify(boosts);
     await loadAll();
     applyAll("external");
     await syncSubWatches();
+    if (JSON.stringify(boosts) !== before) notifyBoostsChanged();
     return list();
   }
 
@@ -853,6 +882,7 @@ export function createEngine(host: Host) {
     boosts.sort((a, b) => a.name.localeCompare(b.name));
     const errors = applyBoost(clean);
     void syncSubWatches();
+    notifyBoostsChanged();
     return { boost: clean, errors };
   }
 
@@ -881,6 +911,7 @@ export function createEngine(host: Host) {
     boosts = boosts.filter((entry) => entry.id !== boostId);
     void syncSubWatches();
     await host.remove(boostDir(boostId));
+    notifyBoostsChanged();
   }
 
   async function duplicate(boostId: string): Promise<Boost> {
@@ -931,6 +962,7 @@ export function createEngine(host: Host) {
     settings = { ...settings, allOff };
     await host.storageSet(SETTINGS_KEY, settings);
     applyAll();
+    notifyBoostsChanged();
   }
 
   function sidebarWidth(): number {
@@ -1000,12 +1032,14 @@ export function createEngine(host: Host) {
     dir = clean;
     diskSnapshot.clear();
     appliedSignatures.clear();
+    appliedChromeSites.clear();
     registeredStyleMatches.clear();
     appliedCss.clear();
     appliedJs.clear();
     await loadAll();
     applyAll();
     await startWatching();
+    notifyBoostsChanged();
   }
 
   async function resetDir(): Promise<void> {
@@ -1015,12 +1049,14 @@ export function createEngine(host: Host) {
     await host.mkdir(dir);
     diskSnapshot.clear();
     appliedSignatures.clear();
+    appliedChromeSites.clear();
     registeredStyleMatches.clear();
     appliedCss.clear();
     appliedJs.clear();
     await loadAll();
     applyAll();
     await startWatching();
+    notifyBoostsChanged();
   }
 
   async function addZap(boostId: string, zap: Zap): Promise<Boost> {
@@ -1275,6 +1311,7 @@ export function createEngine(host: Host) {
     clearPick,
     onPickApplied,
     notifyPickApplied,
+    onBoostsChanged,
     reloadMatching,
     reloadBoost,
     syncBoost,

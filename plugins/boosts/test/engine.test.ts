@@ -814,3 +814,42 @@ test("multi-space windows prefer host.activeTab() over another space's active ta
   assert.equal(fake.slots.size, 1);
   assert.equal([...fake.slots.values()][0].key, "tab-1");
 });
+
+test("onBoostsChanged fires only on real changes and syncWindowPanels uses O(1) fast path", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+
+  let notifications = 0;
+  const off = engine.onBoostsChanged(() => {
+    notifications += 1;
+  });
+
+  // Unchanged refresh should not notify.
+  await engine.refresh();
+  assert.equal(notifications, 0);
+
+  // Upsert notifies.
+  const b = await engine.newBoostForUrl("https://example.com/");
+  assert.equal(notifications, 1);
+
+  // External file edit synced via syncBoost notifies once; no-op syncBoost does not.
+  fake.files.set(`/cfg/boosts/${b.id}/styles.css`, "h1 { color: teal; }");
+  await engine.syncBoost(b.id);
+  assert.equal(notifications, 2);
+  await engine.syncBoost(b.id);
+  assert.equal(notifications, 2);
+
+  off();
+
+  // Single open panel whose active tab didn't change skips listTabs() scan.
+  await engine.openPanel();
+  let listTabsCalls = 0;
+  const origListTabs = fake.host.listTabs;
+  fake.host.listTabs = () => {
+    listTabsCalls += 1;
+    return origListTabs();
+  };
+  await engine.syncWindowPanels();
+  assert.equal(listTabsCalls, 0);
+});
