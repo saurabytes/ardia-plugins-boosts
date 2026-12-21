@@ -3,7 +3,7 @@
 
 import { command } from "ardia/chrome";
 import { broadcast, message } from "ardia/extensions";
-import { active, activeChanged, closed, opened } from "ardia/tabs";
+import { active, activeChanged, closed, opened, updated } from "ardia/tabs";
 import { hostOf, isWebUrl, parseDeclarationLines, primaryBoostForUrl, type Rule, type Zap } from "./boosts.ts";
 import { engine, realHost } from "./instance.ts";
 import { TOPIC_PICK_APPLIED, TOPIC_PICK_DONE, TOPIC_PICK_READY, TOPIC_PICK_START, TOPIC_PICKED } from "./picker.ts";
@@ -179,10 +179,16 @@ async function main(): Promise<void> {
     void handleCommand(event.command);
   });
 
-  // Keep each open window's panel attached to that window's active tab and
-  // clean up mounts if a window is closed.
-  activeChanged.on(() => {
+  // Keep each open window's panel attached to that window's active tab, clean
+  // up mounts if a window is closed, and fan out tab updates through the engine
+  // so mounted panel views can subscribe and unsubscribe cleanly with zero
+  // zombie listeners on ardia/tabs.
+  activeChanged.on((tab?: { id?: string; windowId?: string } | null) => {
     void engine.syncWindowPanels();
+    engine.notifyTabEvent({ kind: "active", tab });
+  });
+  updated.on((tab?: { id?: string; windowId?: string } | null) => {
+    engine.notifyTabEvent({ kind: "updated", tab });
   });
   closed.on(() => {
     void engine.syncWindowPanels();
@@ -204,17 +210,13 @@ async function main(): Promise<void> {
     if (event.topic === TOPIC_PICK_DONE) {
       const done = (event.payload ?? {}) as { mode?: string; zapped?: number };
       engine.stopPick();
+      engine.notifyPickDone();
       if (done.mode === "zap") {
         const count = typeof done.zapped === "number" ? done.zapped : 0;
         void notify("Zap done", count > 0 ? `Hid ${count} element${count === 1 ? "" : "s"}. Restore any of them in the Boosts panel.` : "Nothing was zapped.");
       }
     }
   });
-
-  setInterval(() => {
-    // pendingPick() expires stale picks; make sure the picker script goes too.
-    if (!engine.pendingPick()) engine.stopPick();
-  }, 15000);
 }
 
 void main().catch((error) => {

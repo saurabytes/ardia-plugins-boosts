@@ -492,8 +492,11 @@ export function createEngine(host: Host) {
   }
 
   type PickAppliedEvent = { mode: "zap" | "style" | "copy"; boostId: string };
+  type TabChangeEvent = { kind: "active" | "updated"; tab?: { id?: string; windowId?: string } | null };
   const pickAppliedListeners = new Set<(event: PickAppliedEvent) => void>();
+  const pickDoneListeners = new Set<() => void>();
   const boostsChangedListeners = new Set<() => void>();
+  const tabEventListeners = new Set<(event: TabChangeEvent) => void>();
 
   function onPickApplied(listener: (event: PickAppliedEvent) => void): () => void {
     pickAppliedListeners.add(listener);
@@ -506,6 +509,23 @@ export function createEngine(host: Host) {
     for (const listener of [...pickAppliedListeners]) {
       try {
         listener(event);
+      } catch {
+        // Listener failure should not break picker flow.
+      }
+    }
+  }
+
+  function onPickDone(listener: () => void): () => void {
+    pickDoneListeners.add(listener);
+    return () => {
+      pickDoneListeners.delete(listener);
+    };
+  }
+
+  function notifyPickDone(): void {
+    for (const listener of [...pickDoneListeners]) {
+      try {
+        listener();
       } catch {
         // Listener failure should not break picker flow.
       }
@@ -525,6 +545,23 @@ export function createEngine(host: Host) {
         listener();
       } catch {
         // Listener failure should not break engine updates.
+      }
+    }
+  }
+
+  function onTabEvent(listener: (event: TabChangeEvent) => void): () => void {
+    tabEventListeners.add(listener);
+    return () => {
+      tabEventListeners.delete(listener);
+    };
+  }
+
+  function notifyTabEvent(event: TabChangeEvent): void {
+    for (const listener of [...tabEventListeners]) {
+      try {
+        listener(event);
+      } catch {
+        // Listener failure should not break tab updates.
       }
     }
   }
@@ -681,8 +718,28 @@ export function createEngine(host: Host) {
     diskSnapshot.set(boost.id, { json, css: boost.css, js: boost.js });
   }
 
+  // Live watch is opt-in (off by default) so normal browsing incurs zero
+  // filesystem watcher overhead or spurious FSEvents from .git / .DS_Store.
   function isWatchMode(): boolean {
-    return settings.watchMode !== false;
+    return settings.watchMode === true;
+  }
+
+  function isRelevantBoostFile(changedPath: string, isSubWatch: boolean): boolean {
+    if (!changedPath) return true;
+    const norm = changedPath.replace(/\\/g, "/");
+    if (norm.includes("/.git/") || norm.endsWith("/.git")) return false;
+    const base = norm.slice(norm.lastIndexOf("/") + 1);
+    if (!base) return true;
+    if (base.startsWith(".") || base.endsWith("~") || base.endsWith(".tmp") || base.endsWith(".swp")) {
+      return false;
+    }
+    if (isSubWatch) {
+      // Directory-level events may report the folder name itself; file events
+      // must match one of the three boost files.
+      if (base === "boost.json" || base === "styles.css" || base === "script.js") return true;
+      return !base.includes(".");
+    }
+    return true;
   }
 
   function stopSubWatches(): void {
@@ -728,7 +785,9 @@ export function createEngine(host: Host) {
     for (const id of wanted) {
       if (subWatches.has(id)) continue;
       try {
-        const handle = await host.watch(boostDir(id), () => scheduleReload(id));
+        const handle = await host.watch(boostDir(id), (changedPath) => {
+          if (isRelevantBoostFile(changedPath, true)) scheduleReload(id);
+        });
         if (dir !== currentDir || !isWatchMode() || subWatches.has(id)) {
           try {
             host.unwatch(handle);
@@ -739,7 +798,7 @@ export function createEngine(host: Host) {
         }
         subWatches.set(id, handle);
       } catch {
-        // Subfolder may not exist yet or watch limit reached; root watch/poll still covers it.
+        // Subfolder may not exist yet or watch limit reached; root watch still covers it.
       }
     }
   }
@@ -755,7 +814,7 @@ export function createEngine(host: Host) {
       reloadTimer = null;
       if (target) void syncBoostFiles(target);
       else void refresh();
-    }, 100);
+    }, 250);
   }
 
   async function startWatching(): Promise<void> {
@@ -770,7 +829,9 @@ export function createEngine(host: Host) {
     stopSubWatches();
     if (!isWatchMode()) return;
     try {
-      watchId = await host.watch(dir, () => scheduleReload());
+      watchId = await host.watch(dir, (changedPath) => {
+        if (isRelevantBoostFile(changedPath, false)) scheduleReload();
+      });
     } catch {
       watchId = null;
     }
@@ -1084,9 +1145,13 @@ export function createEngine(host: Host) {
   // and picks started from commands take the same path. (Previously only
   // the command path armed the handler, so panel picks were dropped.)
   let pick: { boostId: string; mode: "zap" | "style" | "copy"; at: number } | null = null;
+  let pickerRegistered = false;
+  let pickExpireTimer: ReturnType<typeof setTimeout> | null = null;
 
   function pendingPick(): { boostId: string; mode: "zap" | "style" | "copy"; at: number } | null {
-    if (pick && Date.now() - pick.at > 180000) pick = null;
+    if (pick && Date.now() - pick.at > 180000) {
+      stopPick();
+    }
     return pick;
   }
 
@@ -1101,9 +1166,9 @@ export function createEngine(host: Host) {
   ): Promise<{ tabId: string; host: string }> {
     const boost = get(boostId);
     if (!boost) throw new Error("Boost not found.");
-    pick = { boostId, mode, at: Date.now() };
     const tab = resolveTargetTab(windowId);
     if (!tab || !isWebUrl(tab.url)) throw new Error("Open the website in the active tab first.");
+    pick = { boostId, mode, at: Date.now() };
     const matches = boost.matches.length > 0 ? [...boost.matches] : [patternForHost(hostOf(tab.url), true)];
     host.registerScript({
       id: PICKER_ID,
@@ -1114,6 +1179,12 @@ export function createEngine(host: Host) {
       world: "ISOLATED",
       allFrames: false,
     });
+    pickerRegistered = true;
+    if (pickExpireTimer) clearTimeout(pickExpireTimer);
+    pickExpireTimer = setTimeout(() => {
+      pickExpireTimer = null;
+      if (pick && Date.now() - pick.at >= 180000) stopPick();
+    }, 180000);
     host.broadcast(TOPIC_PICK_START, { mode });
     try {
       await host.reloadTab(tab.id);
@@ -1126,6 +1197,12 @@ export function createEngine(host: Host) {
 
   function stopPick(): void {
     pick = null;
+    if (pickExpireTimer) {
+      clearTimeout(pickExpireTimer);
+      pickExpireTimer = null;
+    }
+    if (!pickerRegistered) return;
+    pickerRegistered = false;
     try {
       host.unregisterScript(PICKER_ID);
     } catch {
@@ -1311,7 +1388,11 @@ export function createEngine(host: Host) {
     clearPick,
     onPickApplied,
     notifyPickApplied,
+    onPickDone,
+    notifyPickDone,
     onBoostsChanged,
+    onTabEvent,
+    notifyTabEvent,
     reloadMatching,
     reloadBoost,
     syncBoost,

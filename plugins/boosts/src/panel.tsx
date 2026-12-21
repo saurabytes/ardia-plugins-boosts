@@ -6,8 +6,7 @@
 
 import type { ViewContext } from "ardia/ui";
 import { Favicon, LiquidGlass, Modal, NativeSlot, TextInput } from "ardia/widgets";
-import { active, activeChanged, list, updated } from "ardia/tabs";
-import { message } from "ardia/extensions";
+import { active, list } from "ardia/tabs";
 import { readText, writeText } from "ardia/clipboard";
 import {
   CSS_PRESETS,
@@ -34,7 +33,6 @@ import {
   type TextCase,
 } from "./boosts.ts";
 import { engine, realHost } from "./instance.ts";
-import { TOPIC_PICK_DONE } from "./picker.ts";
 
 type TabLike = { id: string; windowId?: string; url: string; title: string; favicon?: string | null; loading?: boolean; active?: boolean; lastActiveAt?: number };
 type Status = { text: string; kind: "ok" | "error" | "info" };
@@ -262,7 +260,9 @@ export default function BoostsPanel(
     tabKeyRef.current = nextKey;
     setTabState(next);
   };
-  const [selectedId, setSelectedId] = cx.useState<string>("");
+  const initialSelected =
+    (tab && isWebUrl(tab.url) ? primaryBoostForUrl(boosts, tab.url) : null) ?? boosts[0] ?? null;
+  const [selectedId, setSelectedId] = cx.useState<string>(initialSelected?.id ?? "");
   const [selectedRule, setSelectedRule] = cx.useState<number>(-1);
   const [search, setSearch] = cx.useState<string>("");
   const [status, setStatus] = cx.useState<Status>({ text: "", kind: "info" });
@@ -275,11 +275,11 @@ export default function BoostsPanel(
     setPickingState(next);
   };
   const [confirmDelete, setConfirmDelete] = cx.useState<boolean>(false);
-  const [nameDraft, setNameDraft] = cx.useState<string>("");
-  const [patternDraft, setPatternDraft] = cx.useState<string>("");
-  const [hexDraft, setHexDraft] = cx.useState<string>("");
+  const [nameDraft, setNameDraft] = cx.useState<string>(initialSelected?.name ?? "");
+  const [patternDraft, setPatternDraft] = cx.useState<string>(initialSelected?.matches[0] ?? "");
+  const [hexDraft, setHexDraft] = cx.useState<string>(initialSelected?.tint ?? "");
   const [declDraft, setDeclDraft] = cx.useState<string>("");
-  const [dirDraft, setDirDraft] = cx.useState<string>("");
+  const [dirDraft, setDirDraft] = cx.useState<string>(() => engine.dir());
   const [listOpen, setListOpen] = cx.useState<boolean>(false);
   const [editorOpen, setEditorOpen] = cx.useState<boolean>(false);
   const [openSection, setOpenSection] = cx.useState<"color" | "type" | "zap" | "rules" | "css" | "js" | "none">("color");
@@ -332,21 +332,18 @@ export default function BoostsPanel(
     startedAt: number;
   } | null>(null);
   const [dragging, setDragging] = cx.useState<boolean>(false);
+  const lastMoveCommitRef = cx.useRef<number>(0);
   const wired = cx.useRef<boolean>(false);
   const wiringGen = cx.useRef<number>(0);
-  const lastTick = cx.useRef<number>(0);
-  const intervalId = cx.useRef<ReturnType<typeof setInterval> | null>(null);
-  const watchIntervalId = cx.useRef<ReturnType<typeof setInterval> | null>(null);
   const statusTimer = cx.useRef<ReturnType<typeof setTimeout> | null>(null);
-  const autoTimer = cx.useRef<ReturnType<typeof setTimeout> | null>(null);
   const pickAppliedOffRef = cx.useRef<(() => void) | null>(null);
+  const pickDoneOffRef = cx.useRef<(() => void) | null>(null);
   const boostsChangedOffRef = cx.useRef<(() => void) | null>(null);
+  const tabEventOffRef = cx.useRef<(() => void) | null>(null);
   const boostsJson = cx.useRef<string>(JSON.stringify(boosts));
-  const selectedRef = cx.useRef<string>("");
+  const selectedRef = cx.useRef<string>(initialSelected?.id ?? "");
   const watchedIdRef = cx.useRef<string | null>(null);
   const lastLiveAtRef = cx.useRef<number>(0);
-  const watchBusyRef = cx.useRef<boolean>(false);
-  const autoKeyRef = cx.useRef<string>("");
   const [watchMode, setWatchModeState] = cx.useState<boolean>(() => engine.watchMode());
 
   const selected = boosts.find((boost) => boost.id === selectedId) ?? null;
@@ -363,36 +360,41 @@ export default function BoostsPanel(
 
   const cleanupTimers = () => {
     wiringGen.current += 1;
-    if (intervalId.current) {
-      clearInterval(intervalId.current);
-      intervalId.current = null;
-    }
-    if (watchIntervalId.current) {
-      clearInterval(watchIntervalId.current);
-      watchIntervalId.current = null;
-    }
     if (statusTimer.current) {
       clearTimeout(statusTimer.current);
       statusTimer.current = null;
-    }
-    if (autoTimer.current) {
-      clearTimeout(autoTimer.current);
-      autoTimer.current = null;
     }
     if (pickAppliedOffRef.current) {
       pickAppliedOffRef.current();
       pickAppliedOffRef.current = null;
     }
+    if (pickDoneOffRef.current) {
+      pickDoneOffRef.current();
+      pickDoneOffRef.current = null;
+    }
     if (boostsChangedOffRef.current) {
       boostsChangedOffRef.current();
       boostsChangedOffRef.current = null;
+    }
+    if (tabEventOffRef.current) {
+      tabEventOffRef.current();
+      tabEventOffRef.current = null;
     }
   };
 
   const say = (text: string, kind: Status["kind"] = "ok") => {
     setStatus({ text, kind });
     if (statusTimer.current) clearTimeout(statusTimer.current);
-    statusTimer.current = setTimeout(() => setStatus({ text: "", kind: "info" }), kind === "error" ? 9000 : 5000);
+    const gen = wiringGen.current;
+    statusTimer.current = setTimeout(() => {
+      statusTimer.current = null;
+      if (gen !== wiringGen.current) return;
+      if (mountId !== undefined && !engine.isMountLive(mountId)) {
+        cleanupTimers();
+        return;
+      }
+      setStatus({ text: "", kind: "info" });
+    }, kind === "error" ? 9000 : 5000);
   };
 
   const syncDraftsKeepRule = (boost: Boost | null) => {
@@ -469,34 +471,28 @@ export default function BoostsPanel(
     }
   };
 
-  // Wiring: event-driven subscriptions + lightweight fallback watch tick for
-  // atomic-save editors. Avoids periodic full refresh() polls and skips
-  // re-renders when SPA routes or titles change on the same host.
+  // Wiring: 100% event-driven subscriptions via engine pub/sub (zero timers,
+  // zero zombie listeners on ardia/tabs or ardia/extensions, and zero
+  // re-renders on same-host SPA route or title updates).
   const ensureWired = () => {
     if (wired.current) return;
     wired.current = true;
     wiringGen.current += 1;
     const gen = wiringGen.current;
-    if (intervalId.current) {
-      clearInterval(intervalId.current);
-      intervalId.current = null;
-    }
-    if (watchIntervalId.current) {
-      clearInterval(watchIntervalId.current);
-      watchIntervalId.current = null;
-    }
-    setDirDraft(engine.dir());
-    setWatchModeState(engine.watchMode());
-    const initial = engine.list();
-    if (initial.length > 0 && !selectedRef.current) {
-      const currentTab = tabRef.current ?? detectTab();
-      const primary = currentTab && isWebUrl(currentTab.url) ? primaryBoostForUrl(initial, currentTab.url) : null;
-      selectBoost(primary ?? initial[0] ?? null);
-    }
-    activeChanged.on(() => {
+    tabEventOffRef.current?.();
+    tabEventOffRef.current = engine.onTabEvent((event) => {
       if (gen !== wiringGen.current) return;
       if (mountId !== undefined && !engine.isMountLive(mountId)) {
         cleanupTimers();
+        return;
+      }
+      if (event.kind === "updated") {
+        const changedTab = event.tab;
+        if (changedTab && typeof changedTab === "object") {
+          if (windowId && windowId !== "__default__" && changedTab.windowId && changedTab.windowId !== windowId) return;
+          if (changedTab.id && tabRef.current?.id && changedTab.id !== tabRef.current.id) return;
+        }
+        setTabIfChanged(detectTab());
         return;
       }
       const next = detectTab();
@@ -505,19 +501,6 @@ export default function BoostsPanel(
         const primary = primaryBoostForUrl(engine.list(), next.url);
         if (primary && primary.id !== selectedRef.current) selectBoost(primary);
       }
-    });
-    updated.on((changedTab?: { id?: string; windowId?: string } | null) => {
-      if (gen !== wiringGen.current) return;
-      if (mountId !== undefined && !engine.isMountLive(mountId)) {
-        cleanupTimers();
-        return;
-      }
-      // Ignore updates from other windows or background tabs (O(1) fast path).
-      if (changedTab && typeof changedTab === "object") {
-        if (windowId && windowId !== "__default__" && changedTab.windowId && changedTab.windowId !== windowId) return;
-        if (changedTab.id && tabRef.current?.id && changedTab.id !== tabRef.current.id) return;
-      }
-      setTabIfChanged(detectTab());
     });
     const handlePickApplied = (payload: { mode?: string; boostId?: string }) => {
       if (gen !== wiringGen.current) return;
@@ -547,6 +530,16 @@ export default function BoostsPanel(
     };
     pickAppliedOffRef.current?.();
     pickAppliedOffRef.current = engine.onPickApplied(handlePickApplied);
+    pickDoneOffRef.current?.();
+    pickDoneOffRef.current = engine.onPickDone(() => {
+      if (gen !== wiringGen.current) return;
+      if (mountId !== undefined && !engine.isMountLive(mountId)) {
+        cleanupTimers();
+        return;
+      }
+      setPicking(null);
+      refreshList(engine.list());
+    });
     boostsChangedOffRef.current?.();
     boostsChangedOffRef.current = engine.onBoostsChanged(() => {
       if (gen !== wiringGen.current) return;
@@ -560,80 +553,8 @@ export default function BoostsPanel(
       }
       announceLiveUpdate();
     });
-    message.on((event: { topic: string; payload: unknown }) => {
-      if (gen !== wiringGen.current) return;
-      if (mountId !== undefined && !engine.isMountLive(mountId)) {
-        cleanupTimers();
-        return;
-      }
-      if (event.topic === TOPIC_PICK_DONE) {
-        setPicking(null);
-        refreshList(engine.list());
-      }
-    });
-    // Lightweight targeted watch fallback (1.5s) for editors that use atomic
-    // temp-file renames: checks ONLY the current site's boost folder and does
-    // zero setState calls unless files on disk actually changed.
-    watchIntervalId.current = setInterval(() => {
-      if (gen !== wiringGen.current) return;
-      if (mountId !== undefined && !engine.isMountLive(mountId)) {
-        cleanupTimers();
-        return;
-      }
-      if (!engine.watchMode() || watchBusyRef.current) return;
-      const targetId = watchedIdRef.current;
-      if (!targetId) return;
-      watchBusyRef.current = true;
-      void engine
-        .syncBoost(targetId)
-        .then((res) => {
-          if (gen !== wiringGen.current) return;
-          if (res.changed) {
-            refreshList(engine.list());
-            announceLiveUpdate();
-          }
-        })
-        .catch(() => {
-          // Folder may have been removed externally; OS root watcher reconciles it.
-        })
-        .finally(() => {
-          watchBusyRef.current = false;
-        });
-    }, 1500);
   };
   if (!dismissed && (mountId === undefined || engine.isMountLive(mountId))) ensureWired();
-
-  // Auto-select: follow the open website. Re-evaluated whenever an input
-  // changes — panel (re)open, tab/site change, boosts finishing their
-  // async load, or the site's primary boost changing — so a late load
-  // can never leave the editor pointing at the wrong boost. A manual
-  // selection survives until one of those inputs changes.
-  {
-    const opens = engine.panelOpens();
-    const primary = tab && isWebUrl(tab.url) ? primaryBoostForUrl(boosts, tab.url) : null;
-    const autoKey = `${opens}|${tab?.id ?? ""}|${tabHost}|${primary ? primary.id : ""}|${boosts.length > 0}`;
-    if (autoKey !== autoKeyRef.current) {
-      autoKeyRef.current = autoKey;
-      if (autoTimer.current) {
-        clearTimeout(autoTimer.current);
-        autoTimer.current = null;
-      }
-      if (primary) {
-        autoTimer.current = setTimeout(() => {
-          autoTimer.current = null;
-          if (mountId !== undefined && !engine.isMountLive(mountId)) return;
-          setListOpen(false);
-          if (primary.id !== selectedRef.current) selectBoost(primary);
-        }, 0);
-      } else if (tabHost) {
-        autoTimer.current = setTimeout(() => {
-          autoTimer.current = null;
-          if (mountId !== undefined && !engine.isMountLive(mountId)) return;
-          setListOpen(true);
-        }, 0);
-      }
-    }
-  }
 
   const beginPick = async (mode: "zap" | "style" | "copy", target?: Boost | null) => {
     const boost = target ?? selected;
@@ -676,6 +597,7 @@ export default function BoostsPanel(
   const resizeStart = (payload: { x: number; y: number }) => {
     if (!windowId || popped || typeof payload?.x !== "number") return;
     resizeRef.current = { sx: payload.x, w0: sidebarWidthRef.current, side: sidebarSide, startedAt: Date.now() };
+    lastMoveCommitRef.current = 0;
     setResizing(true);
   };
   const resizeMove = (payload: { x: number; y: number; buttons?: number }) => {
@@ -689,11 +611,16 @@ export default function BoostsPanel(
     const raw = drag.side === "right" ? drag.w0 - dx : drag.w0 + dx;
     const next = Math.min(640, Math.max(280, Math.round(raw)));
     if (next === sidebarWidthRef.current) return;
-    setSidebarWidth(next);
+    sidebarWidthRef.current = next;
+    const now = Date.now();
+    if (now - lastMoveCommitRef.current < 24) return;
+    lastMoveCommitRef.current = now;
+    setSidebarWidthState(next);
   };
   const resizeEnd = () => {
     if (!resizeRef.current && !resizing) return;
     resizeRef.current = null;
+    setSidebarWidthState(sidebarWidthRef.current);
     setResizing(false);
     void engine.setSidebarWidth(sidebarWidthRef.current);
   };
@@ -715,6 +642,7 @@ export default function BoostsPanel(
         active: immediate,
         startedAt: Date.now(),
       };
+      lastMoveCommitRef.current = 0;
       if (immediate) setDragging(true);
     };
   const dragMove = (payload: { x: number; y: number; buttons?: number }) => {
@@ -769,12 +697,17 @@ export default function BoostsPanel(
     ) {
       return;
     }
-    setGeom(next);
+    geomRef.current = next;
+    const now = Date.now();
+    if (now - lastMoveCommitRef.current < 16) return;
+    lastMoveCommitRef.current = now;
+    setGeomState(next);
   };
   const dragEnd = () => {
     const active = dragRef.current?.active === true;
     if (!dragRef.current && !dragging) return;
     dragRef.current = null;
+    if (active) setGeomState(geomRef.current);
     setDragging(false);
     if (active) void engine.setPopGeom(geomRef.current);
   };
@@ -1002,16 +935,31 @@ export default function BoostsPanel(
                 <div class={`size-2 rounded-full shrink-0 ${watchMode && activeSiteBoost.enabled && !allOff ? "bg-success" : "bg-muted"}`} />
                 <div class="flex-1 min-w-0">
                   <div class="text-xs text-muted truncate">
-                    {watchMode ? "Live watch · styles.css & boost.json update live" : "Live watch paused · edits won't auto-apply"}
+                    {watchMode ? "Live watch · styles.css updates live" : "Live watch off · click Apply after editing"}
                   </div>
                 </div>
+                <Btn
+                  label="Apply"
+                  quiet
+                  onClick={() => {
+                    const target = activeSiteBoost;
+                    void engine
+                      .syncBoost(target.id)
+                      .then(({ boost, changed }) => {
+                        refreshList(engine.list());
+                        syncDraftsKeepRule(boost);
+                        say(changed ? `Applied ${boost.name} live.` : `${boost.name} is already up to date.`);
+                      })
+                      .catch((error) => say(errorText(error), "error"));
+                  }}
+                />
                 <Switch
                   on={watchMode}
                   onClick={() => {
                     const next = !watchMode;
                     setWatchModeState(next);
                     void engine.setWatchMode(next).then(() => {
-                      say(next ? "Live watch on — CSS edits update this page without reload." : "Live watch paused.");
+                      say(next ? "Live watch on — CSS edits update this page without reload." : "Live watch off.");
                     });
                   }}
                 />

@@ -534,11 +534,17 @@ test("syncBoost pushes styles.css live via updateStyle without reloading tabs", 
   assert.equal(fake.reloads.length, 0);
 });
 
-test("watch mode registers subfolder watches and toggles cleanly", async () => {
+test("watch mode is off by default, filters irrelevant files, and toggles cleanly", async () => {
   const fake = fakeHost();
   const engine = createEngine(fake.host);
   await engine.init();
   const paths = () => [...fake.watched.values()].map((entry) => entry.path);
+  assert.equal(engine.watchMode(), false);
+  assert.equal(fake.watched.size, 0);
+
+  // Turning watch mode on registers root and subfolder watches.
+  await engine.setWatchMode(true);
+  assert.equal(engine.watchMode(), true);
   assert.ok(paths().includes("/cfg/boosts"));
   assert.ok(paths().includes("/cfg/boosts/example-wikipedia-reading"));
 
@@ -546,6 +552,21 @@ test("watch mode registers subfolder watches and toggles cleanly", async () => {
   engine.setWatchedBoost(boost.id);
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.ok(paths().includes(`/cfg/boosts/${boost.id}`));
+
+  // Irrelevant paths (.DS_Store, .git) should not trigger sync/reload.
+  let readsAfter = 0;
+  const origReadText = fake.host.readText;
+  fake.host.readText = async (p) => {
+    readsAfter += 1;
+    return origReadText(p);
+  };
+  for (const entry of fake.watched.values()) {
+    entry.onChange("/cfg/boosts/.DS_Store");
+    entry.onChange("/cfg/boosts/.git/index");
+    entry.onChange(`/cfg/boosts/${boost.id}/.styles.css.swp`);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(readsAfter, 0);
 
   // Pausing watch mode drops all watches; resuming brings them back.
   await engine.setWatchMode(false);
@@ -747,11 +768,35 @@ test("startWatching tolerates unwatch throwing", async () => {
   const fake = fakeHost();
   const engine = createEngine(fake.host);
   await engine.init();
+  await engine.setWatchMode(true);
 
   fake.host.unwatch = () => {
     throw new Error("stale watch id");
   };
   await assert.doesNotReject(() => engine.setDir("/cfg/boosts"));
+});
+
+test("stopPick does not call unregisterScript when no picker is active", async () => {
+  const fake = fakeHost();
+  let pickerUnregisterCalls = 0;
+  const origUnregister = fake.host.unregisterScript;
+  fake.host.unregisterScript = (id) => {
+    if (id === "boosts-picker") pickerUnregisterCalls += 1;
+    return origUnregister(id);
+  };
+  const engine = createEngine(fake.host);
+  await engine.init();
+
+  engine.stopPick();
+  engine.stopPick();
+  assert.equal(pickerUnregisterCalls, 0);
+
+  const boost = await engine.newBoostForUrl("https://www.wikipedia.org/wiki/Boost");
+  await engine.startPick(boost.id, "zap");
+  engine.stopPick();
+  assert.equal(pickerUnregisterCalls, 1);
+  engine.stopPick();
+  assert.equal(pickerUnregisterCalls, 1);
 });
 
 test("applyForSite errors do not cause repeated style re-registration on refresh, and untinted boosts skip applyForSite", async () => {
