@@ -25,8 +25,8 @@ function fakeHost() {
   let nextSplitId = 1;
   let activeTabIndex = 0;
   const tabs: TabLike[] = [
-    { id: "tab-1", windowId: "win-1", url: "https://www.wikipedia.org/wiki/Boost", title: "Boost", favicon: null, active: true },
-    { id: "tab-2", windowId: "win-1", url: "https://example.com/", title: "Example", favicon: null, active: false },
+    { id: "tab-1", windowId: "win-1", profile: "default", url: "https://www.wikipedia.org/wiki/Boost", title: "Boost", favicon: null, active: true },
+    { id: "tab-2", windowId: "win-1", profile: "default", url: "https://example.com/", title: "Example", favicon: null, active: false },
   ];
 
   const host: Host = {
@@ -112,7 +112,15 @@ function fakeHost() {
     newTab: async (options) => {
       const id = `tab-boost-${nextTabId++}`;
       const windowId = options.window ?? tabs[activeTabIndex]?.windowId ?? "win-1";
-      tabs.push({ id, windowId, url: options.url, title: "Boosts", favicon: null, active: !options.background });
+      tabs.push({
+        id,
+        windowId,
+        profile: options.profile ?? "default",
+        url: options.url,
+        title: "Boosts",
+        favicon: null,
+        active: !options.background,
+      });
       if (!options.background) activeTabIndex = tabs.length - 1;
       return { tabId: id, windowId };
     },
@@ -152,8 +160,18 @@ function fakeHost() {
     openWindow: async (url) => {
       openedWindows.push(url);
       const id = `tab-pop-${nextTabId++}`;
-      tabs.push({ id, windowId: `win-pop-${nextTabId}`, url, title: "Boosts", favicon: null, active: true });
+      const windowId = `win-pop-${nextTabId}`;
+      tabs.push({ id, windowId, profile: "default", url, title: "Boosts", favicon: null, active: true });
       activeTabIndex = tabs.length - 1;
+      return { windowId, tabId: id, little: true };
+    },
+    closeWindow: async (windowId) => {
+      const idx = tabs.findIndex((t) => t.windowId === windowId);
+      if (idx >= 0) {
+        closedTabs.push(tabs[idx].id);
+        tabs.splice(idx, 1);
+        if (activeTabIndex >= tabs.length) activeTabIndex = Math.max(0, tabs.length - 1);
+      }
     },
     focusTab: async (tabId) => {
       focusedTabs.push(tabId);

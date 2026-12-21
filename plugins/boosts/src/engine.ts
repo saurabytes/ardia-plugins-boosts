@@ -39,6 +39,7 @@ export interface SplitLike {
 export interface TabLike {
   id: string;
   windowId?: string;
+  profile?: string;
   url: string;
   title: string;
   favicon?: string | null;
@@ -87,13 +88,14 @@ export interface Host {
   activeTab(): TabLike | null;
   listTabs(): TabLike[];
   reloadTab(tabId: string): Promise<void>;
-  newTab?(options: { window?: string; url: string; background?: boolean }): Promise<{ tabId: string; windowId: string }>;
+  newTab?(options: { window?: string; profile?: string; url: string; background?: boolean }): Promise<{ tabId: string; windowId: string }>;
   listSplits?(windowId?: string): Promise<SplitLike[]>;
   createSplit?(tabs: string[], orientation?: "horizontal" | "vertical"): Promise<SplitLike>;
   resizeSplit?(splitId: string, sizes: number[]): Promise<void>;
   removeSplitTab?(tabId: string): Promise<void>;
   separateSplit?(splitId: string): Promise<void>;
-  openWindow?(url: string): Promise<void>;
+  openWindow?(url: string): Promise<{ windowId?: string; tabId?: string; little?: boolean } | void>;
+  closeWindow?(windowId: string, little?: boolean): Promise<void>;
   focusTab?(tabId: string): Promise<void>;
   closeTab?(tabId: string): Promise<void>;
   broadcast(topic: string, payload: unknown): number;
@@ -172,6 +174,8 @@ export function createEngine(host: Host) {
     pageUrl: string;
     slotHandle: number;
     panelTabId: string;
+    popWindowId?: string;
+    popLittle?: boolean;
     targetTabId: string;
     splitId: string | null;
     side: "left" | "right";
@@ -289,6 +293,13 @@ export function createEngine(host: Host) {
     watchedBoosts.delete(entry.windowId);
     void syncSubWatches();
     let ok = true;
+    if (entry.popped && entry.popWindowId && host.closeWindow) {
+      try {
+        await host.closeWindow(entry.popWindowId, entry.popLittle);
+      } catch {
+        // Window may already be closed; fall through to tab close check.
+      }
+    }
     if (entry.panelTabId && host.closeTab) {
       const stillExists = host.listTabs().some((t) => t.id === entry.panelTabId);
       if (stillExists) {
@@ -404,6 +415,7 @@ export function createEngine(host: Host) {
     try {
       const opened = await host.newTab({
         window: wKey === DEFAULT_WINDOW ? undefined : wKey,
+        profile: targetTab.profile,
         url: pageUrl,
         background: true,
       });
@@ -492,8 +504,11 @@ export function createEngine(host: Host) {
       return false;
     }
     try {
-      await host.openWindow(pageUrl);
-      const popTab = host.listTabs().find((t) => t.url.toLowerCase() === pageUrl.toLowerCase());
+      const opened = await host.openWindow(pageUrl);
+      const popTab =
+        (opened && typeof opened === "object" && opened.tabId
+          ? { id: opened.tabId }
+          : host.listTabs().find((t) => t.url.toLowerCase() === pageUrl.toLowerCase())) ?? null;
       const mounted: WindowPanel = {
         mountId,
         windowId: wKey,
@@ -501,6 +516,8 @@ export function createEngine(host: Host) {
         pageUrl,
         slotHandle,
         panelTabId: popTab?.id ?? "",
+        popWindowId: opened && typeof opened === "object" ? opened.windowId : undefined,
+        popLittle: opened && typeof opened === "object" ? opened.little : undefined,
         targetTabId: targetTab?.id ?? "",
         splitId: null,
         side: sidebarSide(),

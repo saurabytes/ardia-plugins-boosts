@@ -4,7 +4,7 @@
 import { get, set } from "ardia/storage";
 import { list as listScripts, registerScript, registerStyle, unregisterScript, unregisterStyle, updateStyle } from "ardia/scripts";
 import { applyForSite } from "ardia/theme";
-import { active, list as listTabsHost } from "ardia/tabs";
+import { active, close as closeTabHost, list as listTabsHost, open as openTabHost } from "ardia/tabs";
 import { call } from "ardia/browser";
 import { broadcast } from "ardia/extensions";
 import { notify, registerDock, registerSlot, unregister } from "ardia/chrome";
@@ -25,12 +25,22 @@ function wireWatchEvents(): void {
 }
 
 function toTab(
-  tab: { id: string; windowId?: string; url: string; title: string; favicon?: string | null; active?: boolean; lastActiveAt?: number } | null,
+  tab: {
+    id: string;
+    windowId?: string;
+    profile?: string;
+    url: string;
+    title: string;
+    favicon?: string | null;
+    active?: boolean;
+    lastActiveAt?: number;
+  } | null,
 ): TabLike | null {
   if (!tab) return null;
   return {
     id: tab.id,
     windowId: tab.windowId,
+    profile: tab.profile,
     url: tab.url,
     title: tab.title,
     favicon: tab.favicon ?? null,
@@ -89,15 +99,29 @@ export const realHost: Host = {
   applyForSite: (site, spec) => applyForSite(site, spec),
   activeTab: () => toTab(active()),
   listTabs: () =>
-    ((listTabsHost() ?? []) as { id: string; windowId?: string; url: string; title: string; favicon?: string | null; active?: boolean; lastActiveAt?: number }[])
+    ((listTabsHost() ?? []) as {
+      id: string;
+      windowId?: string;
+      profile?: string;
+      url: string;
+      title: string;
+      favicon?: string | null;
+      active?: boolean;
+      lastActiveAt?: number;
+    }[])
       .map((tab) => toTab(tab))
       .filter((tab): tab is TabLike => tab !== null),
   reloadTab: async (tabId) => {
     await call("tabs.reload", { tab: tabId });
   },
   newTab: async (options) => {
-    const res = (await call("new_tab", options)) as { tab: string; window: string };
-    return { tabId: res.tab, windowId: res.window };
+    const tabId = (await openTabHost(options.url, {
+      windowId: options.window,
+      profile: options.profile,
+      background: options.background ?? true,
+    })) as string | null;
+    if (!tabId) throw new Error("Could not open Boosts tab.");
+    return { tabId, windowId: options.window ?? "" };
   },
   listSplits: async (windowId) => {
     const res = (await call("splits.list", windowId ? { window: windowId } : {})) as {
@@ -121,13 +145,22 @@ export const realHost: Host = {
     await call("splits.separate", { split: splitId });
   },
   openWindow: async (url) => {
-    await call("open_window", { urls: [url] });
+    try {
+      const res = (await call("littleArdia.open", { url })) as { id?: string; activeTab?: string };
+      return { windowId: res?.id ?? "", tabId: res?.activeTab ?? "", little: true };
+    } catch {
+      const res = (await call("windows.create", { url })) as { id?: string; activeTab?: string };
+      return { windowId: res?.id ?? "", tabId: res?.activeTab ?? "", little: false };
+    }
+  },
+  closeWindow: async (windowId, little) => {
+    await call(little ? "littleArdia.close" : "windows.close", { window: windowId });
   },
   focusTab: async (tabId) => {
     await call("tabs.focus", { tab: tabId });
   },
   closeTab: async (tabId) => {
-    await call("close_tab", { tab: tabId });
+    await closeTabHost(tabId);
   },
   broadcast: (topic, payload) => broadcast(topic, payload),
   notify: (title, body) => notify(title, body),
