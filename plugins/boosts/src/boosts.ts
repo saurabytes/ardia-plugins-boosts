@@ -62,7 +62,7 @@ export const LIMITS = {
   MAX_MATCHES: 8,
   MAX_ZAPS: 64,
   MAX_RULES: 32,
-  MAX_DECLARATIONS: 24,
+  MAX_DECLARATIONS: 48,
   MAX_CODE_CHARS: 60000,
   MAX_NAME_CHARS: 80,
 } as const;
@@ -324,7 +324,7 @@ export function upsertDeclaration(list: string[], declaration: string): string[]
   const property = declarationProperty(normalized);
   const next = list.filter((entry) => declarationProperty(entry) !== property);
   next.push(normalized);
-  return next.slice(0, LIMITS.MAX_DECLARATIONS);
+  return next.length > LIMITS.MAX_DECLARATIONS ? next.slice(next.length - LIMITS.MAX_DECLARATIONS) : next;
 }
 
 export function fontSizeDeclaration(list: string[], deltaPercent: number): string {
@@ -376,7 +376,10 @@ export function generateCss(boost: Boost): string {
   // --arc-palette-* variables, and migrated Arc Boost CSS references them.
   // Define aliases derived from the boost tint (neutral defaults without
   // one) so that CSS resolves instead of silently doing nothing.
-  if (boost.tint || /--arc-/.test(boost.css)) {
+  const usesArcVar =
+    /--arc-/.test(boost.css) ||
+    boost.rules.some((rule) => rule.declarations.some((decl) => /--arc-/.test(decl)));
+  if (boost.tint || usesArcVar) {
     const arcBase = boost.tint ?? "#ffffff";
     const arcText = readableTextOn(arcBase);
     parts.push(
@@ -414,7 +417,7 @@ export function generateCss(boost: Boost): string {
     if (boost.hue !== 0) counter.push(`hue-rotate(${-boost.hue}deg)`);
     if (counter.length > 0) {
       parts.push(
-        `img, video, canvas, picture, svg, iframe, embed, object {\n  filter: ${counter.join(" ")} !important;\n}`,
+        `img, video, canvas, svg:not(svg svg), iframe, embed, object {\n  filter: ${counter.join(" ")} !important;\n}`,
       );
     }
   }
@@ -525,11 +528,24 @@ export function applyPreset(css: string, presetId: string): string {
 export function removePreset(css: string, presetId: string): string {
   const preset = CSS_PRESETS.find((entry) => entry.id === presetId);
   if (!preset) return css;
-  return css
-    .replace(preset.css, "")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim()
-    .concat(css.trim() ? "\n" : "");
+  let next: string;
+  if (css.includes(preset.css)) {
+    next = css.replace(preset.css, "");
+  } else {
+    const marker = presetMarker(presetId);
+    const start = css.indexOf(marker);
+    if (start < 0) return css;
+    const afterMarker = start + marker.length;
+    const nextPreset = css.indexOf("/* preset:", afterMarker);
+    const nextBlank = css.indexOf("\n\n", afterMarker);
+    let end = css.length;
+    if (nextPreset >= 0 && nextBlank >= 0) end = Math.min(nextPreset, nextBlank);
+    else if (nextPreset >= 0) end = nextPreset;
+    else if (nextBlank >= 0) end = nextBlank;
+    next = css.slice(0, start) + css.slice(end);
+  }
+  const cleaned = next.replace(/\n{3,}/g, "\n\n").trim();
+  return cleaned ? `${cleaned}\n` : "";
 }
 
 // ---------- shuffle (Arc's dice) ----------

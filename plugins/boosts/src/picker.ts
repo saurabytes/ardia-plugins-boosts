@@ -8,6 +8,7 @@ export const TOPIC_PICK_START = "boosts:pick-start";
 export const TOPIC_PICK_READY = "boosts:pick-ready";
 export const TOPIC_PICKED = "boosts:picked";
 export const TOPIC_PICK_DONE = "boosts:pick-done";
+export const TOPIC_PICK_APPLIED = "boosts:pick-applied";
 
 export const PICKER_CODE = `(() => {
   if (window.__ardiaBoostsPicker) { window.__ardiaBoostsPicker.restart(); return; }
@@ -257,5 +258,9 @@ export const PICKER_CODE = `(() => {
       bridge.send("boosts:pick-ready", { host: location.host });
     }
   } catch (err) {}
-  setTimeout(function () { if (!active) start("zap"); }, 800);
+  setTimeout(function () {
+    if (!active) {
+      try { bridge && bridge.send("boosts:pick-ready", { host: location.host }); } catch (err) {}
+    }
+  }, 800);
 })();`;

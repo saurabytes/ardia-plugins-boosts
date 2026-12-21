@@ -50,7 +50,25 @@ export const realHost: Host = {
     unwatch(id);
   },
   openPath: async (path) => {
-    await spawn("open", [path], {});
+    const result = (await spawn("open", [path], {})) as
+      | number
+      | { exitCode?: number; code?: number; status?: number; stderr?: string }
+      | null
+      | undefined;
+    const exit =
+      typeof result === "number"
+        ? result
+        : typeof result?.exitCode === "number"
+          ? result.exitCode
+          : typeof result?.code === "number"
+            ? result.code
+            : typeof result?.status === "number"
+              ? result.status
+              : 0;
+    if (exit !== 0) {
+      const detail = typeof result === "object" && result?.stderr ? `: ${String(result.stderr).trim()}` : "";
+      throw new Error(`Could not open ${path} (exit ${exit})${detail}`);
+    }
   },
   registerStyle: (style) => registerStyle(style),
   updateStyle: (id, css) => updateStyle(id, css),
@@ -60,7 +78,7 @@ export const realHost: Host = {
   listRegistrations: () => listScripts(),
   applyForSite: (site, spec) => applyForSite(site, spec),
   activeTab: () => toTab(active()),
-  listTabs: () => listTabsHost().map((tab) => toTab(tab)).filter((tab): tab is TabLike => tab !== null),
+  listTabs: () => ((listTabsHost() ?? []) as { id: string; windowId?: string; url: string; title: string; favicon?: string | null; active?: boolean }[]).map((tab) => toTab(tab)).filter((tab): tab is TabLike => tab !== null),
   reloadTab: async (tabId) => {
     await call("tabs.reload", { tab: tabId });
   },

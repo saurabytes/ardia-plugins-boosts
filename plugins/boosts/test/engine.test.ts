@@ -576,3 +576,180 @@ test("sidebar width and side persist and clamp cleanly", async () => {
   await engine.setSidebarWidth(100);
   assert.equal(engine.sidebarWidth(), 280);
 });
+
+test("isMountLive tracks live panel mounts accurately", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  assert.equal(engine.isMountLive(999), false);
+
+  await engine.openPanel("win-1");
+  const mountId = ([...fake.slots.values()][0].props as { mountId: number }).mountId;
+  assert.equal(engine.isMountLive(mountId), true);
+
+  await engine.closePanel("win-1");
+  assert.equal(engine.isMountLive(mountId), false);
+});
+
+test("ensureBoostFile creates missing file, preserves existing, and wraps exists errors", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+
+  const cssPath = await engine.ensureBoostFile("my-boost", "styles.css");
+  assert.equal(cssPath, "/cfg/boosts/my-boost/styles.css");
+  assert.equal(fake.files.get(cssPath), "");
+
+  fake.files.set(cssPath, "h1 { color: red; }");
+  await engine.ensureBoostFile("my-boost", "styles.css");
+  assert.equal(fake.files.get(cssPath), "h1 { color: red; }");
+
+  fake.host.exists = async () => {
+    throw new Error("permission denied");
+  };
+  await assert.rejects(() => engine.ensureBoostFile("my-boost", "script.js"), /Could not check script\.js: permission denied/);
+});
+
+test("importFromArc handles custom sourceDir, errors, missing manifests, and partial failures", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+
+  // Default folder missing -> helpful Firestore DB hint
+  fake.dirs.delete("/home/Library/Application Support/Arc/boosts");
+  const missingDefault = await engine.importFromArc();
+  assert.match(missingDefault.error ?? "", /import-arc-boosts\.mjs/);
+
+  // Custom sourceDir missing
+  const missingCustom = await engine.importFromArc("/custom/missing");
+  assert.match(missingCustom.error ?? "", /Folder not found: \/custom\/missing/);
+
+  // Custom sourceDir exists with valid boost, missing manifest, hidden dir, and failing write
+  fake.dirs.add("/custom/arc");
+  fake.dirs.add("/custom/arc/.hidden");
+  fake.dirs.add("/custom/arc/no-manifest");
+  fake.dirs.add("/custom/arc/good-boost");
+  fake.dirs.add("/custom/arc/bad-write");
+  fake.files.set(
+    "/custom/arc/good-boost/manifest.json",
+    JSON.stringify({ name: "Good Boost", content_scripts: [{ matches: ["https://good.example/*"] }] }),
+  );
+  fake.files.set(
+    "/custom/arc/bad-write/manifest.json",
+    JSON.stringify({ name: "Bad Write", content_scripts: [{ matches: ["https://bad.example/*"] }] }),
+  );
+  const origWrite = fake.host.writeText;
+  fake.host.writeText = async (path, text) => {
+    if (path.includes("bad-write")) throw new Error("disk full");
+    await origWrite(path, text);
+  };
+  const result = await engine.importFromArc("/custom/arc");
+  assert.deepEqual(result.imported, ["Good Boost"]);
+  assert.ok(result.skipped.some((s) => s.includes("no-manifest: missing manifest.json")));
+  assert.ok(result.skipped.some((s) => s.includes("Bad Write: disk full")));
+  assert.ok(!result.skipped.some((s) => s.includes(".hidden")));
+
+  // exists() throws -> returns clean error string
+  fake.host.exists = async () => {
+    throw new Error("sandbox denied");
+  };
+  const denied = await engine.importFromArc();
+  assert.match(denied.error ?? "", /sandbox denied/);
+});
+
+test("startPick registers all boost match patterns and cleans up on reload failure", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const boost = await engine.newBoostForUrl("https://www.wikipedia.org/wiki/Boost");
+  await engine.upsert({
+    ...boost,
+    matches: ["*://*.wikipedia.org/*", "*://*.wikimedia.org/*"],
+  });
+
+  await engine.startPick(boost.id, "style");
+  assert.deepEqual(fake.scripts.get("boosts-picker")?.matches, ["*://*.wikipedia.org/*", "*://*.wikimedia.org/*"]);
+
+  engine.stopPick();
+  fake.host.reloadTab = async () => {
+    throw new Error("tab closed");
+  };
+  await assert.rejects(() => engine.startPick(boost.id, "zap"), /tab closed/);
+  assert.equal(engine.pendingPick(), null);
+  assert.equal(fake.scripts.has("boosts-picker"), false);
+});
+
+test("seeded flag prevents re-seeding examples after deleting all boosts", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  const first = await engine.init();
+  assert.equal(first.boosts.length, 2);
+
+  for (const b of first.boosts) {
+    await engine.remove(b.id);
+  }
+  assert.equal(engine.list().length, 0);
+
+  const engine2 = createEngine(fake.host);
+  const second = await engine2.init();
+  assert.equal(second.boosts.length, 0);
+});
+
+test("disabling or removing one boost re-applies chrome tint from another active boost", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const b1 = await engine.newBoostForUrl("https://example.com/");
+  const b2 = await engine.newBoostForUrl("https://example.com/");
+  await engine.upsert({ ...b1, tint: "#e6eefc", tintChrome: true });
+  await engine.upsert({ ...b2, tint: "#f7f1e3", tintChrome: true });
+  assert.equal((fake.siteThemes.get("*.example.com") as { tokens?: { accent?: string } })?.tokens?.accent, "#f7f1e3");
+
+  await engine.upsert({ ...b2, enabled: false });
+  assert.equal((fake.siteThemes.get("*.example.com") as { tokens?: { accent?: string } })?.tokens?.accent, "#e6eefc");
+
+  await engine.remove(b2.id);
+  assert.equal((fake.siteThemes.get("*.example.com") as { tokens?: { accent?: string } })?.tokens?.accent, "#e6eefc");
+
+  await engine.remove(b1.id);
+  assert.equal(fake.siteThemes.has("*.example.com"), false);
+});
+
+test("onPickApplied notifies listeners and supports unsubscribe", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const seen: { mode: string; boostId: string }[] = [];
+  const off = engine.onPickApplied((event) => seen.push(event));
+  engine.notifyPickApplied({ mode: "style", boostId: "abc" });
+  off();
+  engine.notifyPickApplied({ mode: "zap", boostId: "def" });
+  assert.deepEqual(seen, [{ mode: "style", boostId: "abc" }]);
+});
+
+test("setDir keeps previous dir when readDir fails", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const initialDir = engine.dir();
+
+  const origReadDir = fake.host.readDir;
+  fake.host.readDir = async (path) => {
+    if (path === "/bad/dir") throw new Error("not readable");
+    return origReadDir(path);
+  };
+  await assert.rejects(() => engine.setDir("/bad/dir"), /not readable/);
+  assert.equal(engine.dir(), initialDir);
+  assert.equal(engine.settings().dir, undefined);
+});
+
+test("startWatching tolerates unwatch throwing", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+
+  fake.host.unwatch = () => {
+    throw new Error("stale watch id");
+  };
+  await assert.doesNotReject(() => engine.setDir("/cfg/boosts"));
+});

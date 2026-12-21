@@ -6,7 +6,7 @@ import { broadcast, message } from "ardia/extensions";
 import { active, activeChanged, closed, opened } from "ardia/tabs";
 import { hostOf, isWebUrl, parseDeclarationLines, primaryBoostForUrl, type Rule, type Zap } from "./boosts.ts";
 import { engine, realHost } from "./instance.ts";
-import { TOPIC_PICK_DONE, TOPIC_PICK_READY, TOPIC_PICK_START, TOPIC_PICKED } from "./picker.ts";
+import { TOPIC_PICK_APPLIED, TOPIC_PICK_DONE, TOPIC_PICK_READY, TOPIC_PICK_START, TOPIC_PICKED } from "./picker.ts";
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -30,13 +30,14 @@ async function boostForActiveTab(create: boolean) {
 }
 
 async function beginPick(mode: "zap" | "style"): Promise<void> {
+  const tab = active();
   const boost = await boostForActiveTab(true);
   if (!boost) {
     await notify("Boosts", "Open a website first, then zap or style an element.");
     return;
   }
-  const started = await engine.startPick(boost.id, mode);
-  await engine.openPanel();
+  const started = await engine.startPick(boost.id, mode, tab?.windowId);
+  await engine.openPanel(tab?.windowId);
   await notify(
     mode === "zap" ? "Zap mode" : "Style an element",
     mode === "zap"
@@ -70,12 +71,13 @@ async function handleCommand(id: string): Promise<void> {
       return;
     }
     if (id === "boosts.new-site") {
+      const tab = active();
       const boost = await boostForActiveTab(true);
       if (!boost) {
         await notify("Boosts", "Open a website first, then create a Boost for it.");
         return;
       }
-      await engine.openPanel();
+      await engine.openPanel(tab?.windowId);
       await notify("Boost ready", `${boost.name} — customize it in the Boosts panel.`);
     }
   } catch (error) {
@@ -94,6 +96,7 @@ interface PickedPayload {
 }
 
 async function handlePicked(payload: PickedPayload): Promise<void> {
+  const windowId = active()?.windowId;
   const boostId = engine.pendingPick()?.boostId ?? (await boostForActiveTab(false))?.id;
   if (!boostId) return;
   try {
@@ -106,15 +109,21 @@ async function handlePicked(payload: PickedPayload): Promise<void> {
         label: typeof payload.label === "string" ? payload.label : payload.selector,
       };
       await engine.addZap(boostId, zap);
+      engine.notifyPickApplied({ mode: "zap", boostId });
+      broadcast(TOPIC_PICK_APPLIED, { mode: payload.mode, boostId });
       return;
     }
     if (payload.mode === "copy" && Array.isArray(payload.candidates) && payload.candidates.length > 0) {
       const candidates = payload.candidates
         .filter((candidate) => candidate && typeof candidate.selector === "string")
         .map((candidate) => candidate.selector);
-      if (candidates.length === 0) return;
+      if (candidates.length === 0) {
+        engine.stopPick();
+        return;
+      }
       const declarations = parseDeclarationLines(typeof payload.css === "string" ? payload.css : "");
       if (declarations.length === 0) {
+        engine.stopPick();
         await notify("Boosts", "No styles could be captured from that element.");
         return;
       }
@@ -126,8 +135,10 @@ async function handlePicked(payload: PickedPayload): Promise<void> {
         label: typeof payload.label === "string" ? payload.label : candidates[0],
       };
       await engine.addRule(boostId, rule);
+      engine.notifyPickApplied({ mode: "copy", boostId });
+      broadcast(TOPIC_PICK_APPLIED, { mode: payload.mode, boostId });
       engine.stopPick();
-      await engine.openPanel();
+      await engine.openPanel(windowId);
       await notify("Styles copied", "The element's styles are in a new rule — edit the declarations to override them.");
       return;
     }
@@ -135,7 +146,10 @@ async function handlePicked(payload: PickedPayload): Promise<void> {
       const candidates = payload.candidates
         .filter((candidate) => candidate && typeof candidate.selector === "string")
         .map((candidate) => candidate.selector);
-      if (candidates.length === 0) return;
+      if (candidates.length === 0) {
+        engine.stopPick();
+        return;
+      }
       const unique = payload.candidates.find((candidate) => candidate.count === 1);
       const rule: Rule = {
         selector: unique?.selector ?? candidates[0],
@@ -144,8 +158,10 @@ async function handlePicked(payload: PickedPayload): Promise<void> {
         label: typeof payload.label === "string" ? payload.label : candidates[0],
       };
       await engine.addRule(boostId, rule);
+      engine.notifyPickApplied({ mode: "style", boostId });
+      broadcast(TOPIC_PICK_APPLIED, { mode: payload.mode, boostId });
       engine.stopPick();
-      await engine.openPanel();
+      await engine.openPanel(windowId);
       await notify("CSS rule added", "Style that element in the Boosts panel.");
     }
   } catch (error) {
@@ -190,7 +206,7 @@ async function main(): Promise<void> {
       engine.stopPick();
       if (done.mode === "zap") {
         const count = typeof done.zapped === "number" ? done.zapped : 0;
-        void notify("Zap done", count > 0 ? `Hid ${count} element${count === 1 ? "" : "s"}. Restore any of them in the Boosts dock.` : "Nothing was zapped.");
+        void notify("Zap done", count > 0 ? `Hid ${count} element${count === 1 ? "" : "s"}. Restore any of them in the Boosts panel.` : "Nothing was zapped.");
       }
     }
   });

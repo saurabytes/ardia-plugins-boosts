@@ -95,6 +95,7 @@ export interface Settings {
   dir?: string;
   allOff?: boolean;
   watchMode?: boolean;
+  seeded?: boolean;
   sidebarWidth?: number;
   sidebarSide?: "left" | "right";
   popGeom?: { x: number; y: number; w: number; h: number };
@@ -466,6 +467,37 @@ export function createEngine(host: Host) {
     });
   }
 
+  function fallbackSiteThemeSpec(excludeBoostId: string, site: string): Record<string, unknown> | null {
+    if (settings.allOff) return null;
+    for (const other of boosts) {
+      if (other.id === excludeBoostId || !other.enabled || !other.tintChrome || !other.tint) continue;
+      if (!boostHosts(other).includes(site)) continue;
+      const spec = themeSpecFor(other);
+      if (spec) return spec;
+    }
+    return null;
+  }
+
+  type PickAppliedEvent = { mode: "zap" | "style" | "copy"; boostId: string };
+  const pickAppliedListeners = new Set<(event: PickAppliedEvent) => void>();
+
+  function onPickApplied(listener: (event: PickAppliedEvent) => void): () => void {
+    pickAppliedListeners.add(listener);
+    return () => {
+      pickAppliedListeners.delete(listener);
+    };
+  }
+
+  function notifyPickApplied(event: PickAppliedEvent): void {
+    for (const listener of [...pickAppliedListeners]) {
+      try {
+        listener(event);
+      } catch {
+        // Listener failure should not break picker flow.
+      }
+    }
+  }
+
   function applyBoost(
     boost: Boost,
     source: "internal" | "external" = "internal",
@@ -533,8 +565,9 @@ export function createEngine(host: Host) {
     }
     const spec = active ? themeSpecFor(boost) : null;
     for (const site of boostHosts(boost)) {
+      const nextSpec = spec ?? fallbackSiteThemeSpec(boost.id, site);
       try {
-        host.applyForSite(site, spec);
+        host.applyForSite(site, nextSpec);
       } catch (error) {
         errors.push(`${boost.name} chrome tint: ${errorText(error)}`);
         break;
@@ -690,7 +723,11 @@ export function createEngine(host: Host) {
 
   async function startWatching(): Promise<void> {
     if (watchId !== null) {
-      host.unwatch(watchId);
+      try {
+        host.unwatch(watchId);
+      } catch {
+        // Ignore stale watch handles.
+      }
       watchId = null;
     }
     stopSubWatches();
@@ -763,11 +800,16 @@ export function createEngine(host: Host) {
     dir = settings.dir && settings.dir.trim() ? settings.dir.trim().replace(/\/$/, "") : defaultDir();
     await host.mkdir(dir);
     await loadAll();
-    if (boosts.length === 0) {
+    if (boosts.length === 0 && !settings.seeded) {
       for (const example of exampleBoosts(Date.now())) {
         await saveBoost(example);
       }
+      settings = { ...settings, seeded: true };
+      await host.storageSet(SETTINGS_KEY, settings);
       await loadAll();
+    } else if (!settings.seeded && boosts.length > 0) {
+      settings = { ...settings, seeded: true };
+      await host.storageSet(SETTINGS_KEY, settings);
     }
     applyAll();
     await startWatching();
@@ -790,12 +832,8 @@ export function createEngine(host: Host) {
   }
 
   async function upsert(boost: Boost): Promise<{ boost: Boost; errors: string[] }> {
-    const taken = new Set(boosts.map((entry) => entry.id));
     const clean = sanitizeBoost(boost, boost.css, boost.js, boost.id);
     if (!clean) throw new Error("Boost has no valid site pattern.");
-    if (taken.has(clean.id) && !boosts.some((entry) => entry.id === clean.id)) {
-      clean.id = makeBoostId(clean.name, taken, Math.random().toString(36).slice(2, 6));
-    }
     clean.updatedAt = Date.now();
     await saveBoost(clean);
     const index = boosts.findIndex((entry) => entry.id === clean.id);
@@ -814,8 +852,9 @@ export function createEngine(host: Host) {
     host.unregisterScript(scriptId(boostId));
     if (boost) {
       for (const site of boostHosts(boost)) {
+        const nextSpec = fallbackSiteThemeSpec(boostId, site);
         try {
-          host.applyForSite(site, null);
+          host.applyForSite(site, nextSpec);
         } catch {
           // Tint cleanup is best-effort.
         }
@@ -937,6 +976,7 @@ export function createEngine(host: Host) {
     const clean = nextDir.trim().replace(/\/$/, "");
     if (!clean) throw new Error("Folder path is empty.");
     await host.mkdir(clean);
+    await host.readDir(clean);
     settings = { ...settings, dir: clean };
     await host.storageSet(SETTINGS_KEY, settings);
     dir = clean;
@@ -1010,10 +1050,10 @@ export function createEngine(host: Host) {
     pick = { boostId, mode, at: Date.now() };
     const tab = resolveTargetTab(windowId);
     if (!tab || !isWebUrl(tab.url)) throw new Error("Open the website in the active tab first.");
-    const pattern = boost.matches[0] ?? patternForHost(hostOf(tab.url), true);
+    const matches = boost.matches.length > 0 ? [...boost.matches] : [patternForHost(hostOf(tab.url), true)];
     host.registerScript({
       id: PICKER_ID,
-      matches: [pattern],
+      matches,
       excludeMatches: [],
       code: PICKER_CODE,
       runAt: "document_idle",
@@ -1021,7 +1061,12 @@ export function createEngine(host: Host) {
       allFrames: false,
     });
     host.broadcast(TOPIC_PICK_START, { mode });
-    await host.reloadTab(tab.id);
+    try {
+      await host.reloadTab(tab.id);
+    } catch (error) {
+      stopPick();
+      throw error;
+    }
     return { tabId: tab.id, host: hostOf(tab.url) };
   }
 
@@ -1067,12 +1112,52 @@ export function createEngine(host: Host) {
     return tabs.length;
   }
 
-  async function importFromArc(): Promise<ImportResult> {
-    const home = host.paths().homeDir;
-    if (!home) return { imported: [], skipped: [], error: "Could not find your home folder." };
-    const arcDir = `${home}/Library/Application Support/Arc/boosts`;
-    if (!(await host.exists(arcDir))) {
-      return { imported: [], skipped: [], error: "No Arc boosts folder found on this Mac." };
+  async function ensureBoostFile(boostId: string, file: "styles.css" | "script.js"): Promise<string> {
+    const folder = boostDir(boostId);
+    await host.mkdir(folder);
+    const path = `${folder}/${file}`;
+    let fileExists = false;
+    try {
+      fileExists = await host.exists(path);
+    } catch (error) {
+      throw new Error(`Could not check ${file}: ${errorText(error)}`);
+    }
+    if (!fileExists) {
+      await host.writeText(path, "");
+    }
+    return path;
+  }
+
+  async function importFromArc(sourceDir?: string): Promise<ImportResult> {
+    const customDir = typeof sourceDir === "string" ? sourceDir.trim().replace(/\/$/, "") : "";
+    let arcDir: string;
+    if (customDir) {
+      arcDir = customDir;
+    } else {
+      const home = host.paths().homeDir;
+      if (!home) return { imported: [], skipped: [], error: "Could not find your home folder." };
+      arcDir = `${home}/Library/Application Support/Arc/boosts`;
+    }
+    let dirExists = false;
+    try {
+      dirExists = await host.exists(arcDir);
+    } catch (error) {
+      return {
+        imported: [],
+        skipped: [],
+        error: `Could not access ${arcDir}: ${errorText(error)}`,
+      };
+    }
+    if (!dirExists) {
+      if (customDir) {
+        return { imported: [], skipped: [], error: `Folder not found: ${arcDir}` };
+      }
+      return {
+        imported: [],
+        skipped: [],
+        error:
+          "~/Library/Application Support/Arc/boosts wasn't found. Arc Boosts 2.0 stores boosts in Arc's Firestore DB — run `node scripts/import-arc-boosts.mjs` to extract them into ~/.config/ardia/boosts.",
+      };
     }
     const imported: string[] = [];
     const skipped: string[] = [];
@@ -1086,7 +1171,10 @@ export function createEngine(host: Host) {
       if (entry.name.startsWith(".")) continue;
       const folder = `${arcDir}/${entry.name}`;
       const manifestText = await readOptional(`${folder}/manifest.json`);
-      if (!manifestText) continue;
+      if (!manifestText) {
+        skipped.push(`${entry.name}: missing manifest.json`);
+        continue;
+      }
       let manifest: unknown;
       try {
         manifest = JSON.parse(manifestText);
@@ -1128,8 +1216,12 @@ export function createEngine(host: Host) {
         skipped.push(`${boost.name}: boost limit reached`);
         continue;
       }
-      await upsert(boost);
-      imported.push(boost.name);
+      try {
+        await upsert(boost);
+        imported.push(boost.name);
+      } catch (error) {
+        skipped.push(`${boost.name}: ${errorText(error)}`);
+      }
     }
     return { imported, skipped };
   }
@@ -1163,10 +1255,14 @@ export function createEngine(host: Host) {
     stopPick,
     pendingPick,
     clearPick,
+    onPickApplied,
+    notifyPickApplied,
     reloadMatching,
     reloadBoost,
     syncBoost,
+    ensureBoostFile,
     importFromArc,
+    isMountLive: (mountId: number) => liveMounts.has(mountId),
     openPanel,
     closePanel,
     togglePanel,

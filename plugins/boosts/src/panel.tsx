@@ -34,7 +34,7 @@ import {
   type TextCase,
 } from "./boosts.ts";
 import { engine, realHost } from "./instance.ts";
-import { TOPIC_PICK_DONE, TOPIC_PICKED } from "./picker.ts";
+import { TOPIC_PICK_DONE } from "./picker.ts";
 
 type TabLike = { id: string; windowId?: string; url: string; title: string; favicon?: string | null; loading?: boolean; active?: boolean; lastActiveAt?: number };
 type Status = { text: string; kind: "ok" | "error" | "info" };
@@ -226,6 +226,7 @@ export default function BoostsPanel(
   const [selectedRule, setSelectedRule] = cx.useState<number>(-1);
   const [search, setSearch] = cx.useState<string>("");
   const [status, setStatus] = cx.useState<Status>({ text: "", kind: "info" });
+  const [importNote, setImportNote] = cx.useState<Status | null>(null);
   const [picking, setPicking] = cx.useState<"zap" | "style" | "copy" | null>(null);
   const [confirmDelete, setConfirmDelete] = cx.useState<boolean>(false);
   const [nameDraft, setNameDraft] = cx.useState<string>("");
@@ -254,9 +255,9 @@ export default function BoostsPanel(
       Number.isFinite(saved.w) &&
       Number.isFinite(saved.h) &&
       saved.x >= 0 &&
-      saved.x <= 1200 &&
+      saved.x <= 2000 &&
       saved.y >= 0 &&
-      saved.y <= 700
+      saved.y <= 1200
     ) {
       return {
         x: Math.round(saved.x),
@@ -291,6 +292,8 @@ export default function BoostsPanel(
   const intervalId = cx.useRef<ReturnType<typeof setInterval> | null>(null);
   const watchIntervalId = cx.useRef<ReturnType<typeof setInterval> | null>(null);
   const statusTimer = cx.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoTimer = cx.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pickAppliedOffRef = cx.useRef<(() => void) | null>(null);
   const boostsJson = cx.useRef<string>("");
   const selectedRef = cx.useRef<string>("");
   const watchedIdRef = cx.useRef<string | null>(null);
@@ -302,11 +305,38 @@ export default function BoostsPanel(
   const selected = boosts.find((boost) => boost.id === selectedId) ?? null;
   const tabHost = tab && isWebUrl(tab.url) ? hostOf(tab.url) : "";
   const siteBoosts = tab && isWebUrl(tab.url) ? boostsForUrl(boosts, tab.url) : [];
-  const activeWatchBoost = siteBoosts[0] ?? selected ?? null;
+  const activeSiteBoost = (selected && siteBoosts.some((b) => b.id === selected.id) ? selected : siteBoosts[0]) ?? null;
+  const activeWatchBoost = activeSiteBoost ?? selected ?? null;
   const allOff = engine.settings().allOff === true;
   const onCount = boosts.filter((boost) => boost.enabled).length;
   watchedIdRef.current = activeWatchBoost?.id ?? null;
-  engine.setWatchedBoost(!dismissed && watchMode ? watchedIdRef.current : null, windowId);
+  if (windowId || popped) {
+    engine.setWatchedBoost(!dismissed && watchMode ? watchedIdRef.current : null, windowId);
+  }
+
+  const cleanupTimers = () => {
+    wiringGen.current += 1;
+    if (intervalId.current) {
+      clearInterval(intervalId.current);
+      intervalId.current = null;
+    }
+    if (watchIntervalId.current) {
+      clearInterval(watchIntervalId.current);
+      watchIntervalId.current = null;
+    }
+    if (statusTimer.current) {
+      clearTimeout(statusTimer.current);
+      statusTimer.current = null;
+    }
+    if (autoTimer.current) {
+      clearTimeout(autoTimer.current);
+      autoTimer.current = null;
+    }
+    if (pickAppliedOffRef.current) {
+      pickAppliedOffRef.current();
+      pickAppliedOffRef.current = null;
+    }
+  };
 
   const say = (text: string, kind: Status["kind"] = "ok") => {
     setStatus({ text, kind });
@@ -314,10 +344,14 @@ export default function BoostsPanel(
     statusTimer.current = setTimeout(() => setStatus({ text: "", kind: "info" }), kind === "error" ? 9000 : 5000);
   };
 
-  const syncDrafts = (boost: Boost | null) => {
+  const syncDraftsKeepRule = (boost: Boost | null) => {
     setNameDraft(boost?.name ?? "");
     setPatternDraft(boost?.matches[0] ?? "");
     setHexDraft(boost?.tint ?? "");
+  };
+
+  const syncDrafts = (boost: Boost | null) => {
+    syncDraftsKeepRule(boost);
     setDeclDraft("");
     setSelectedRule(-1);
   };
@@ -347,6 +381,7 @@ export default function BoostsPanel(
       refreshList(engine.list());
       selectedRef.current = result.boost.id;
       setSelectedId(result.boost.id);
+      syncDraftsKeepRule(result.boost);
       if (result.errors.length > 0) say(result.errors[0], "error");
       else if (success) say(success);
     } catch (error) {
@@ -401,6 +436,10 @@ export default function BoostsPanel(
     setDirDraft(engine.dir());
     activeChanged.on(() => {
       if (gen !== wiringGen.current) return;
+      if (mountId !== undefined && !engine.isMountLive(mountId)) {
+        cleanupTimers();
+        return;
+      }
       const next = detectTab();
       setTab(next);
       if (next && isWebUrl(next.url)) {
@@ -410,31 +449,56 @@ export default function BoostsPanel(
     });
     updated.on(() => {
       if (gen !== wiringGen.current) return;
+      if (mountId !== undefined && !engine.isMountLive(mountId)) {
+        cleanupTimers();
+        return;
+      }
       setTab(detectTab());
     });
+    const handlePickApplied = (payload: { mode?: string; boostId?: string }) => {
+      if (gen !== wiringGen.current) return;
+      if (mountId !== undefined && !engine.isMountLive(mountId)) {
+        cleanupTimers();
+        return;
+      }
+      const list = engine.list();
+      refreshList(list);
+      if (payload.boostId && list.some((b) => b.id === payload.boostId)) {
+        selectedRef.current = payload.boostId;
+        setSelectedId(payload.boostId);
+      }
+      const boost = engine.get(selectedRef.current);
+      if (boost) syncDraftsKeepRule(boost);
+      if (payload.mode === "style" || payload.mode === "copy") {
+        setPicking(null);
+        if (boost && boost.rules.length > 0) setSelectedRule(boost.rules.length - 1);
+        setEditorOpen(true);
+        setOpenSection("rules");
+        say(payload.mode === "copy" ? "Styles copied into a new rule — tweak the declarations to override." : "Rule added — add declarations below to style it.");
+      } else {
+        setEditorOpen(true);
+        setOpenSection("zap");
+        say("Element hidden. Click more, or Done in the page bar.");
+      }
+    };
+    pickAppliedOffRef.current?.();
+    pickAppliedOffRef.current = engine.onPickApplied(handlePickApplied);
     message.on((event: { topic: string; payload: unknown }) => {
       if (gen !== wiringGen.current) return;
-      if (event.topic === TOPIC_PICKED) {
-        const payload = (event.payload ?? {}) as { mode?: string; candidates?: { selector: string }[] };
-        void engine.refresh().then((list) => {
-          refreshList(list);
-          if (payload.mode === "style" || payload.mode === "copy") {
-            setPicking(null);
-            const boost = engine.get(selectedRef.current);
-            if (boost && boost.rules.length > 0) setSelectedRule(boost.rules.length - 1);
-            setEditorOpen(true);
-            setOpenSection("rules");
-            say(payload.mode === "copy" ? "Styles copied into a new rule — tweak the declarations to override." : "Rule added — add declarations below to style it.");
-          } else {
-            setEditorOpen(true);
-            setOpenSection("zap");
-            say("Element hidden. Click more, or Done in the page bar.");
-          }
-        });
+      if (mountId !== undefined && !engine.isMountLive(mountId)) {
+        cleanupTimers();
+        return;
       }
       if (event.topic === TOPIC_PICK_DONE) {
         setPicking(null);
-        void engine.refresh().then((list) => refreshList(list));
+        void engine.refresh().then((list) => {
+          if (gen !== wiringGen.current) return;
+          if (mountId !== undefined && !engine.isMountLive(mountId)) {
+            cleanupTimers();
+            return;
+          }
+          refreshList(list);
+        });
       }
     });
     // Fast targeted watch tick while the panel is open: checks only the
@@ -442,6 +506,10 @@ export default function BoostsPanel(
     // without a page reload even if an editor uses atomic temp-file saves.
     watchIntervalId.current = setInterval(() => {
       if (gen !== wiringGen.current) return;
+      if (mountId !== undefined && !engine.isMountLive(mountId)) {
+        cleanupTimers();
+        return;
+      }
       if (!engine.watchMode() || watchBusyRef.current) return;
       const targetId = watchedIdRef.current;
       if (!targetId) return;
@@ -463,6 +531,10 @@ export default function BoostsPanel(
     }, 350);
     intervalId.current = setInterval(() => {
       if (gen !== wiringGen.current) return;
+      if (mountId !== undefined && !engine.isMountLive(mountId)) {
+        cleanupTimers();
+        return;
+      }
       lastTick.current = Date.now();
       const runner = engine.watchMode() ? engine.refresh() : Promise.resolve(engine.list());
       void runner.then((list) => {
@@ -476,7 +548,7 @@ export default function BoostsPanel(
       });
     }, 2000);
   };
-  if (!dismissed) ensureWired();
+  if (!dismissed && (mountId === undefined || engine.isMountLive(mountId))) ensureWired();
 
   // Auto-select: follow the open website. Re-evaluated whenever an input
   // changes — panel (re)open, tab/site change, boosts finishing their
@@ -489,13 +561,23 @@ export default function BoostsPanel(
     const autoKey = `${opens}|${tab?.id ?? ""}|${tabHost}|${primary ? primary.id : ""}|${boosts.length > 0}`;
     if (autoKey !== autoKeyRef.current) {
       autoKeyRef.current = autoKey;
+      if (autoTimer.current) {
+        clearTimeout(autoTimer.current);
+        autoTimer.current = null;
+      }
       if (primary) {
-        setTimeout(() => {
+        autoTimer.current = setTimeout(() => {
+          autoTimer.current = null;
+          if (mountId !== undefined && !engine.isMountLive(mountId)) return;
           setListOpen(false);
           if (primary.id !== selectedRef.current) selectBoost(primary);
         }, 0);
       } else if (tabHost) {
-        setTimeout(() => setListOpen(true), 0);
+        autoTimer.current = setTimeout(() => {
+          autoTimer.current = null;
+          if (mountId !== undefined && !engine.isMountLive(mountId)) return;
+          setListOpen(true);
+        }, 0);
       }
     }
   }
@@ -645,23 +727,11 @@ export default function BoostsPanel(
   };
 
   const closeThisPanel = () => {
-    wiringGen.current += 1;
+    cleanupTimers();
     dragRef.current = null;
     resizeRef.current = null;
     setDragging(false);
     setResizing(false);
-    if (intervalId.current) {
-      clearInterval(intervalId.current);
-      intervalId.current = null;
-    }
-    if (watchIntervalId.current) {
-      clearInterval(watchIntervalId.current);
-      watchIntervalId.current = null;
-    }
-    if (statusTimer.current) {
-      clearTimeout(statusTimer.current);
-      statusTimer.current = null;
-    }
     setDismissed(true);
     void (popped ? engine.closePopped(windowId, mountId) : engine.closePanel(windowId, mountId));
   };
@@ -708,7 +778,7 @@ export default function BoostsPanel(
               <Btn label="Pop out" quiet onClick={() => void engine.popOut(windowId)} />
             </div>
           ) : null}
-          <Btn label="Close" quiet onClick={closeThisPanel} />
+          {windowId || popped ? <Btn label="Close" quiet onClick={closeThisPanel} /> : null}
         </div>
         {status.text ? (
           <div class="flex flex-row items-center gap-2">
@@ -786,7 +856,7 @@ export default function BoostsPanel(
               />
             </div>
           ))}
-          {siteBoosts.length > 0 ? (
+          {activeSiteBoost ? (
             <div class="flex flex-col gap-2 w-full">
               <div class="flex flex-row items-center gap-1.5">
                 <div class="text-xs text-muted whitespace-nowrap">Look</div>
@@ -796,28 +866,26 @@ export default function BoostsPanel(
                       <div
                         key={tint.label}
                         class={`size-6 rounded-full cursor-pointer border-2 flex flex-row items-center justify-center ${
-                          (siteBoosts[0]?.tint ?? null) === null ? "border-accent" : "border-transparent"
+                          (activeSiteBoost.tint ?? null) === null ? "border-accent" : "border-transparent"
                         }`}
                         onClick={() => {
-                          const target = siteBoosts[0];
-                          if (!target) return;
+                          const target = activeSiteBoost;
                           selectBoost(target);
                           void commit({ ...target, tint: null }, "Tint cleared.");
                         }}
                       >
                         <div class="size-4 rounded-full border border-border bg-surface flex flex-row items-center justify-center">
-                          <div class="text-[10px] text-muted">∅</div>
+                          <div class="text-xs text-muted">∅</div>
                         </div>
                       </div>
                     ) : (
                       <div
                         key={tint.label}
                         class={`size-6 rounded-full cursor-pointer border-2 flex flex-row items-center justify-center ${
-                          siteBoosts[0]?.tint === tint.color ? "border-accent" : "border-transparent"
+                          activeSiteBoost.tint === tint.color ? "border-accent" : "border-transparent"
                         }`}
                         onClick={() => {
-                          const target = siteBoosts[0];
-                          if (!target) return;
+                          const target = activeSiteBoost;
                           selectBoost(target);
                           void commit({ ...target, tint: tint.color, autoText: true }, "Tint applied.");
                         }}
@@ -831,8 +899,7 @@ export default function BoostsPanel(
                   label="Shuffle"
                   quiet
                   onClick={() => {
-                    const target = siteBoosts[0];
-                    if (!target) return;
+                    const target = activeSiteBoost;
                     selectBoost(target);
                     void commit(shuffleBoost(target, Math.random), "Shuffled tint and font.");
                   }}
@@ -842,8 +909,7 @@ export default function BoostsPanel(
                 <Btn
                   label="Zap element"
                   onClick={() => {
-                    const target = siteBoosts[0];
-                    if (!target) return;
+                    const target = activeSiteBoost;
                     selectBoost(target);
                     setOpenSection("zap");
                     void beginPick("zap", target);
@@ -852,8 +918,7 @@ export default function BoostsPanel(
                 <Btn
                   label="Style element"
                   onClick={() => {
-                    const target = siteBoosts[0];
-                    if (!target) return;
+                    const target = activeSiteBoost;
                     selectBoost(target);
                     setOpenSection("rules");
                     void beginPick("style", target);
@@ -862,11 +927,11 @@ export default function BoostsPanel(
                 <Btn
                   label="Edit CSS"
                   onClick={() => {
-                    const target = siteBoosts[0];
-                    if (!target) return;
+                    const target = activeSiteBoost;
                     selectBoost(target);
-                    void realHost
-                      .openPath(`${engine.boostDir(target.id)}/styles.css`)
+                    void engine
+                      .ensureBoostFile(target.id, "styles.css")
+                      .then((filePath) => realHost.openPath(filePath))
                       .then(() => {
                         say(
                           watchMode
@@ -880,7 +945,7 @@ export default function BoostsPanel(
                 />
               </div>
               <div class="flex flex-row items-center gap-2 pt-0.5">
-                <div class={`size-2 rounded-full shrink-0 ${watchMode && siteBoosts[0].enabled && !allOff ? "bg-success" : "bg-muted"}`} />
+                <div class={`size-2 rounded-full shrink-0 ${watchMode && activeSiteBoost.enabled && !allOff ? "bg-success" : "bg-muted"}`} />
                 <div class="flex-1 min-w-0">
                   <div class="text-xs text-muted truncate">
                     {watchMode ? "Live watch · styles.css & boost.json update live" : "Live watch paused · edits won't auto-apply"}
@@ -978,7 +1043,9 @@ export default function BoostsPanel(
                       .syncBoost(selected.id)
                       .then(({ boost, changed, jsChanged }) => {
                         refreshList(engine.list());
-                        selectBoost(boost);
+                        selectedRef.current = boost.id;
+                        setSelectedId(boost.id);
+                        syncDraftsKeepRule(boost);
                         if (jsChanged) {
                           say(`${boost.name}: CSS applied live · click Reload tab for script.js.`, "info");
                         } else if (changed) {
@@ -998,7 +1065,9 @@ export default function BoostsPanel(
                       .reloadBoost(selected.id)
                       .then(({ boost, tabs }) => {
                         refreshList(engine.list());
-                        selectBoost(boost);
+                        selectedRef.current = boost.id;
+                        setSelectedId(boost.id);
+                        syncDraftsKeepRule(boost);
                         say(`Reloaded ${boost.name} · ${tabs} tab${tabs === 1 ? "" : "s"} refreshed.`);
                       })
                       .catch((error) => say(errorText(error), "error"));
@@ -1049,7 +1118,7 @@ export default function BoostsPanel(
                       onClick={() => update({ tint: null })}
                     >
                       <div class="size-6 rounded-full border border-border bg-surface flex flex-row items-center justify-center">
-                        <div class="text-xs text-muted w-full">∅</div>
+                        <div class="text-xs text-muted">∅</div>
                       </div>
                     </div>
                   ) : (
@@ -1174,7 +1243,7 @@ export default function BoostsPanel(
                 >
                   <div class="flex-1 min-w-0"><div class="text-xs font-medium truncate">{entry.label}</div></div>
                   <Badge label={`${entry.declarations.length} decl`} />
-                  <div class="text-xs text-muted w-full">{index === selectedRule ? "▾" : "›"}</div>
+                  <div class="text-xs text-muted w-3 shrink-0">{index === selectedRule ? "▾" : "›"}</div>
                 </div>
               ))}
               {rule ? (
@@ -1281,7 +1350,16 @@ export default function BoostsPanel(
                   : "Live watch is paused — click Apply now after editing styles.css."}
               </div>
               <div class="flex flex-row flex-wrap gap-1.5">
-                <Btn label="Edit file" primary onClick={() => { void realHost.openPath(`${engine.boostDir(selected.id)}/styles.css`).catch((error) => say(errorText(error), "error")); }} />
+                <Btn
+                  label="Edit file"
+                  primary
+                  onClick={() => {
+                    void engine
+                      .ensureBoostFile(selected.id, "styles.css")
+                      .then((filePath) => realHost.openPath(filePath))
+                      .catch((error) => say(errorText(error), "error"));
+                  }}
+                />
                 <Btn
                   label="Apply now"
                   onClick={() => {
@@ -1289,14 +1367,33 @@ export default function BoostsPanel(
                       .syncBoost(selected.id)
                       .then(({ boost, changed }) => {
                         refreshList(engine.list());
-                        selectBoost(boost);
+                        selectedRef.current = boost.id;
+                        setSelectedId(boost.id);
+                        syncDraftsKeepRule(boost);
                         say(changed ? `Applied ${boost.name}/styles.css live.` : "styles.css is already live.");
                       })
                       .catch((error) => say(errorText(error), "error"));
                   }}
                 />
-                <Btn label="Paste" onClick={() => { void readText().then((text) => { if (text) update({ css: text }, "CSS pasted and applied."); else say("Clipboard is empty.", "error"); }); }} />
-                <Btn label="Copy" onClick={() => { void writeText(selected.css).then(() => say("CSS copied.")); }} />
+                <Btn
+                  label="Paste"
+                  onClick={() => {
+                    void readText()
+                      .then((text) => {
+                        if (text) update({ css: text }, "CSS pasted and applied.");
+                        else say("Clipboard is empty.", "error");
+                      })
+                      .catch((error) => say(errorText(error), "error"));
+                  }}
+                />
+                <Btn
+                  label="Copy"
+                  onClick={() => {
+                    void writeText(selected.css)
+                      .then(() => say("CSS copied."))
+                      .catch((error) => say(errorText(error), "error"));
+                  }}
+                />
               </div>
               <div class="flex flex-col gap-1">
                 <div class="text-xs text-muted w-full">Presets</div>
@@ -1323,10 +1420,43 @@ export default function BoostsPanel(
             <Disclosure title="Custom JavaScript" hint={selected.js.trim() ? `${selected.js.length} chars` : "script.js"} open={openSection === "js"} onToggle={() => setOpenSection(openSection === "js" ? "none" : "js")}>
               <div class="text-xs text-muted w-full">Runs after reload. In ISOLATED world you get `boost.send/on`.</div>
               <div class="flex flex-row flex-wrap gap-1.5">
-                <Btn label="Edit file" onClick={() => { void realHost.openPath(`${engine.boostDir(selected.id)}/script.js`).catch((error) => say(errorText(error), "error")); }} />
-                <Btn label="Paste" onClick={() => { void readText().then((text) => { if (text) update({ js: text }, "JavaScript pasted. Reload the tab to run it."); else say("Clipboard is empty.", "error"); }); }} />
-                <Btn label="Copy" onClick={() => { void writeText(selected.js).then(() => say("JavaScript copied.")); }} />
-                <Btn label="Reload matching tabs" onClick={() => { void engine.reloadMatching(selected).then((count) => say(`Reloaded ${count} tab${count === 1 ? "" : "s"}.`)); }} />
+                <Btn
+                  label="Edit file"
+                  onClick={() => {
+                    void engine
+                      .ensureBoostFile(selected.id, "script.js")
+                      .then((filePath) => realHost.openPath(filePath))
+                      .catch((error) => say(errorText(error), "error"));
+                  }}
+                />
+                <Btn
+                  label="Paste"
+                  onClick={() => {
+                    void readText()
+                      .then((text) => {
+                        if (text) update({ js: text }, "JavaScript pasted. Reload the tab to run it.");
+                        else say("Clipboard is empty.", "error");
+                      })
+                      .catch((error) => say(errorText(error), "error"));
+                  }}
+                />
+                <Btn
+                  label="Copy"
+                  onClick={() => {
+                    void writeText(selected.js)
+                      .then(() => say("JavaScript copied."))
+                      .catch((error) => say(errorText(error), "error"));
+                  }}
+                />
+                <Btn
+                  label="Reload matching tabs"
+                  onClick={() => {
+                    void engine
+                      .reloadMatching(selected)
+                      .then((count) => say(`Reloaded ${count} tab${count === 1 ? "" : "s"}.`))
+                      .catch((error) => say(errorText(error), "error"));
+                  }}
+                />
               </div>
               <div class="flex flex-col gap-1">
                 <div class="text-xs text-muted w-full">Run at</div>
@@ -1385,20 +1515,25 @@ export default function BoostsPanel(
               return (
                 <div
                   key={boost.id}
-                  class={`flex flex-row items-center gap-2 rounded-lg border px-2.5 py-1.5 cursor-pointer ${
+                  class={`flex flex-row items-center gap-2 rounded-lg border px-2.5 py-1.5 ${
                     isSelected ? "bg-surface-hover border-accent" : "bg-surface border-border hover:bg-surface-hover"
                   }`}
-                  onClick={() => {
-                    selectBoost(boost);
-                    setEditorOpen(true);
-                    setListOpen(false);
-                  }}
                 >
-                  <Favicon url={`https://${host}`} size={14} />
-                  <div class="flex-1 min-w-0"><div class="text-xs font-medium truncate">{boost.name}</div></div>
-                  <div class="text-xs text-muted truncate max-w-[180px]">
-                    {host}
-                    {badges.length > 0 ? ` · ${badges.join(" · ")}` : ""}
+                  <div
+                    class="flex-1 min-w-0 flex flex-row items-center gap-2 cursor-pointer"
+                    onClick={() => {
+                      selectBoost(boost);
+                      setEditorOpen(true);
+                      setListOpen(false);
+                    }}
+                  >
+                    <Favicon url={`https://${host}`} size={14} />
+                    <div class="flex-1 min-w-0">
+                      <div class="text-xs font-medium truncate">{boost.name}</div>
+                    </div>
+                    <div class="text-xs text-muted truncate">
+                      {`${host}${badges.length > 0 ? ` · ${badges.join(" · ")}` : ""}`}
+                    </div>
                   </div>
                   <Switch on={boost.enabled} onClick={() => void commit({ ...boost, enabled: !boost.enabled })} />
                 </div>
@@ -1426,20 +1561,32 @@ export default function BoostsPanel(
               label="Import from Arc"
               primary
               onClick={() => {
+                setImportNote({ text: "Reading Arc boosts…", kind: "info" });
                 say("Reading Arc boosts…", "info");
                 void engine
                   .importFromArc()
                   .then((result) => {
                     refreshList(engine.list(), false);
-                    if (result.error) say(result.error, "error");
-                    else
-                      say(
-                        `Imported ${result.imported.length} Arc boost${result.imported.length === 1 ? "" : "s"}${
-                          result.skipped.length > 0 ? ` · skipped ${result.skipped.length}` : ""
-                        }.`,
-                      );
+                    if (result.error) {
+                      setImportNote({ text: result.error, kind: "error" });
+                      say(result.error, "error");
+                    } else if (result.imported.length === 0 && result.skipped.length === 0) {
+                      const msg = "No Arc boosts found to import.";
+                      setImportNote({ text: msg, kind: "info" });
+                      say(msg, "info");
+                    } else {
+                      const msg = `Imported ${result.imported.length} Arc boost${result.imported.length === 1 ? "" : "s"}${
+                        result.skipped.length > 0 ? ` · skipped ${result.skipped.length}` : ""
+                      }.`;
+                      setImportNote({ text: msg, kind: "ok" });
+                      say(msg);
+                    }
                   })
-                  .catch((error) => say(errorText(error), "error"));
+                  .catch((error) => {
+                    const msg = errorText(error);
+                    setImportNote({ text: msg, kind: "error" });
+                    say(msg, "error");
+                  });
               }}
             />
             <Btn
@@ -1456,6 +1603,12 @@ export default function BoostsPanel(
               }}
             />
           </div>
+          {importNote ? (
+            <div class="flex flex-row items-center gap-2">
+              <div class={`size-2 rounded-full shrink-0 ${importNote.kind === "error" ? "bg-danger" : importNote.kind === "info" ? "bg-accent" : "bg-success"}`} />
+              <div class={`text-xs ${importNote.kind === "error" ? "text-danger" : "text-muted"}`}>{importNote.text}</div>
+            </div>
+          ) : null}
           <TextInput
             value={dirDraft}
             placeholder="Custom boosts folder path (e.g. a git checkout)"
@@ -1471,7 +1624,7 @@ export default function BoostsPanel(
             }}
           />
           <div class="text-xs text-muted w-full">
-            Arc import reads code Boosts from ~/Library/Application Support/Arc/boosts. Zap/font/color-only Arc Boosts live in Arc's sync database and cannot be imported from files. Arc stops working Dec 22, 2026.
+            Arc import reads legacy unpacked Boosts from ~/Library/Application Support/Arc/boosts. For modern Arc Boosts 2.0 stored in Arc's local Firestore DB, run: node scripts/import-arc-boosts.mjs (writes to ~/.config/ardia/boosts).
           </div>
           {engine.problems().map((problem) => (
             <div key={problem} class="flex flex-row items-center gap-2">
@@ -1557,7 +1710,7 @@ export default function BoostsPanel(
             onMouseDown={dragStart("resize-s")}
           />
           <div
-            class={`absolute bottom-0 right-0 size-7 ${dragging ? "cursor-grabbing" : "cursor-grab"} flex flex-row items-end justify-end bg-surface border-t border-l border-accent rounded-tl-lg`}
+            class={`absolute bottom-0 right-0 size-7 ${dragging ? "cursor-grabbing" : "cursor-grab"} flex flex-row items-end justify-end bg-surface border-t border-l border-accent rounded-lg`}
             onMouseDown={dragStart("resize")}
           >
             <div class="text-xs text-accent pr-1 pb-0.5">◢</div>

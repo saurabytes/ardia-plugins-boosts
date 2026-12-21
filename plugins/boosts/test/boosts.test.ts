@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  LIMITS,
   applyPreset,
   arcImportBoost,
   boostsForUrl,
@@ -29,6 +30,7 @@ import {
   validSelector,
   withSubdomains,
 } from "../src/boosts.ts";
+import { PICKER_CODE, TOPIC_PICK_APPLIED } from "../src/picker.ts";
 
 test("validatePattern mirrors Ardia rules", () => {
   assert.equal(validatePattern("*://*/*").ok, true);
@@ -294,4 +296,64 @@ test("parseWebUrl parses without the URL global (QuickJS has none)", () => {
   assert.equal(parseWebUrl("ardia://newtab"), null);
   assert.equal(parseWebUrl("not a url"), null);
   assert.equal(matchPattern("*://*.monarch.com/*", "https://app.monarch.com/accounts?x=1"), true);
+});
+
+test("upsertDeclaration raises limit to 48 and keeps the newly added declaration", () => {
+  assert.equal(LIMITS.MAX_DECLARATIONS, 48);
+  const full = Array.from({ length: LIMITS.MAX_DECLARATIONS }, (_, i) => `--p-${i}: ${i}px;`);
+  const next = upsertDeclaration(full, "color: rebeccapurple !important");
+  assert.equal(next.length, LIMITS.MAX_DECLARATIONS);
+  assert.equal(next[next.length - 1], "color: rebeccapurple !important;");
+  assert.equal(next[0], "--p-1: 1px;");
+});
+
+test("generateCss avoids double-inverting picture and nested svg", () => {
+  const boost = defaultBoost({
+    id: "inv",
+    name: "Inv",
+    matches: ["*://*.example.com/*"],
+    invert: true,
+  });
+  const css = generateCss(boost);
+  assert.match(css, /img, video, canvas, svg:not\(svg svg\), iframe, embed, object/);
+  assert.equal(css.includes("picture"), false);
+});
+
+test("generateCss emits Arc palette aliases when --arc- is used in rules", () => {
+  const boost = defaultBoost({
+    id: "arc-rule",
+    name: "Arc Rule",
+    matches: ["*://*.example.com/*"],
+    rules: [
+      {
+        selector: ".card",
+        candidates: [".card"],
+        declarations: ["background: var(--arc-palette-backgroundSecondary);"],
+        label: ".card",
+      },
+    ],
+  });
+  const css = generateCss(boost);
+  assert.match(css, /--arc-palette-background: #ffffff/);
+  assert.match(css, /--arc-palette-backgroundSecondary:/);
+});
+
+test("removePreset strips edited preset blocks and returns empty string when nothing remains", () => {
+  const added = applyPreset("", "reading-width");
+  const edited = added.replace("760px", "900px").replace("  max-width", "    max-width");
+  assert.equal(removePreset(edited, "reading-width"), "");
+
+  const withOther = `${edited}\nh1 { color: teal; }\n`;
+  assert.equal(removePreset(withOther, "reading-width"), "h1 { color: teal; }\n");
+
+  const twoPresets = applyPreset(edited, "clear-links");
+  const onlyClear = removePreset(twoPresets, "reading-width");
+  assert.equal(hasPreset(onlyClear, "reading-width"), false);
+  assert.equal(hasPreset(onlyClear, "clear-links"), true);
+});
+
+test("picker exports TOPIC_PICK_APPLIED and never falls back to zap on timeout", () => {
+  assert.equal(TOPIC_PICK_APPLIED, "boosts:pick-applied");
+  assert.equal(PICKER_CODE.includes('start("zap")'), false);
+  assert.match(PICKER_CODE, /boosts:pick-ready/);
 });
