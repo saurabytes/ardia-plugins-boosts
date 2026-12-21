@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createEngine, type Host, type ScriptRegistration, type StyleRegistration, type TabLike } from "../src/engine.ts";
+import { createEngine, POPOUT_URL, type Host, type ScriptRegistration, type StyleRegistration, type TabLike } from "../src/engine.ts";
 
 function fakeHost() {
   const files = new Map<string, string>();
@@ -13,10 +13,14 @@ function fakeHost() {
   const broadcasts: { topic: string; payload: unknown }[] = [];
   const watched = new Map<number, { path: string; onChange: (path: string) => void }>();
   const styleUpdates: { id: string; css: string }[] = [];
-  const docks = new Map<number, { id: string; title: string; edge: string; view: string }>();
+  const docks = new Map<number, { id: string; title: string; edge: string; view: string; export?: string; props?: unknown }>();
   const slots = new Map<number, { slot: string; key?: string; mode?: string; view: string; export?: string; props?: unknown }>();
+  const openedWindows: string[] = [];
+  const focusedTabs: string[] = [];
+  const closedTabs: string[] = [];
   let nextHandle = 100;
   let nextWatch = 1;
+  let nextTabId = 10;
   let activeTabIndex = 0;
   const tabs: TabLike[] = [
     { id: "tab-1", windowId: "win-1", url: "https://www.wikipedia.org/wiki/Boost", title: "Boost", favicon: null, active: true },
@@ -103,6 +107,25 @@ function fakeHost() {
     reloadTab: async (tabId) => {
       reloads.push(tabId);
     },
+    openWindow: async (url) => {
+      openedWindows.push(url);
+      const id = `tab-pop-${nextTabId++}`;
+      tabs.push({ id, windowId: `win-pop-${nextTabId}`, url, title: "Boosts", favicon: null, active: true });
+      activeTabIndex = tabs.length - 1;
+    },
+    focusTab: async (tabId) => {
+      focusedTabs.push(tabId);
+      const idx = tabs.findIndex((t) => t.id === tabId);
+      if (idx >= 0) activeTabIndex = idx;
+    },
+    closeTab: async (tabId) => {
+      closedTabs.push(tabId);
+      const idx = tabs.findIndex((t) => t.id === tabId);
+      if (idx >= 0) {
+        tabs.splice(idx, 1);
+        if (activeTabIndex >= tabs.length) activeTabIndex = Math.max(0, tabs.length - 1);
+      }
+    },
     broadcast: (topic, payload) => {
       broadcasts.push({ topic, payload });
       return 1;
@@ -131,6 +154,9 @@ function fakeHost() {
     broadcasts,
     docks,
     slots,
+    openedWindows,
+    focusedTabs,
+    closedTabs,
     watched,
     styleUpdates,
     tabs,
@@ -293,25 +319,25 @@ test("panel stays closed on init and toggles open and closed on demand", async (
 
   assert.equal(await engine.togglePanel(), true);
   assert.equal(engine.panelOpen(), true);
-  assert.equal(fake.slots.size, 1);
-  assert.equal([...fake.slots.values()][0].slot, "content.root");
-  assert.equal([...fake.slots.values()][0].mode, "wrap");
-  assert.equal([...fake.slots.values()][0].key, "tab-1");
-  assert.equal(([...fake.slots.values()][0].props as { windowId?: string; popped?: boolean }).windowId, "win-1");
-  assert.equal(([...fake.slots.values()][0].props as { windowId?: string; popped?: boolean }).popped, false);
+  assert.equal(fake.docks.size, 1);
+  assert.equal(fake.slots.size, 0);
+  assert.equal([...fake.docks.values()][0].edge, "right");
+  assert.equal(([...fake.docks.values()][0].props as { mode?: string }).mode, "dock");
 
   assert.equal(await engine.togglePanel(), false);
   assert.equal(engine.panelOpen(), false);
-  assert.equal(fake.slots.size, 0);
+  assert.equal(fake.docks.size, 0);
 
   assert.equal(await engine.togglePanel(), true);
-  assert.equal(fake.slots.size, 1);
+  assert.equal(fake.docks.size, 1);
+  assert.equal(fake.slots.size, 0);
 
   assert.equal(await engine.closePanel(), true);
   assert.equal(await engine.closePanel(), true);
   assert.equal(await engine.openPanel(), true);
   assert.equal(await engine.openPanel(), true);
-  assert.equal(fake.slots.size, 1);
+  assert.equal(fake.docks.size, 1);
+  assert.equal(fake.slots.size, 0);
   // Opens counter only moves on closed -> open transitions (panel uses it
   // to auto-select the current site's boost on reopen).
   assert.equal(engine.panelOpens(), 3);
@@ -358,125 +384,107 @@ test("startPick arms the pending pick for both entry paths", async () => {
   assert.equal(fake.scripts.has("boosts-picker"), false);
 });
 
-test("popOut floats the panel inside content.root wrap; dockBack returns it to the window side panel", async () => {
+test("dock uses registerDock (never content.root wrap) and popOut opens a standalone window", async () => {
   const fake = fakeHost();
   const engine = createEngine(fake.host);
   await engine.init();
+  assert.equal(fake.docks.size, 0);
   assert.equal(fake.slots.size, 0);
   assert.equal(engine.isPopped(), false);
 
+  // Open panel mounts in Ardia's native dock rail, never content.root wrap.
   assert.equal(await engine.openPanel(), true);
-  assert.equal(fake.slots.size, 1);
+  assert.equal(fake.docks.size, 1);
+  assert.equal(fake.slots.size, 0);
+  assert.equal([...fake.docks.values()][0].edge, "right");
+  assert.equal(([...fake.docks.values()][0].props as { mode?: string }).mode, "dock");
   assert.equal(engine.isPopped(), false);
 
-  assert.equal(await engine.popOut(), true);
-  assert.equal(engine.isPopped(), true);
-  assert.equal(fake.slots.size, 1);
-  assert.equal([...fake.slots.values()][0].slot, "content.root");
-  assert.equal([...fake.slots.values()][0].mode, "wrap");
-  assert.equal([...fake.slots.values()][0].key, "tab-1");
-  assert.equal(([...fake.slots.values()][0].props as { windowId?: string; popped?: boolean }).windowId, "win-1");
-  assert.equal(([...fake.slots.values()][0].props as { windowId?: string; popped?: boolean }).popped, true);
+  // Switching sidebar side moves the live dock rail to the left edge.
+  await engine.setSidebarSide("left");
+  assert.equal(fake.docks.size, 1);
+  assert.equal([...fake.docks.values()][0].edge, "left");
 
-  // Toggle while popped docks back instead of closing.
+  // Pop out closes the dock and opens a standalone Boosts window.
+  assert.equal(await engine.popOut(), true);
+  assert.equal(fake.docks.size, 0);
+  assert.equal(fake.slots.size, 0);
+  assert.equal(engine.isPopped(), true);
+  assert.deepEqual(fake.openedWindows, [POPOUT_URL]);
+
+  // Even while the popped-out Boosts window is focused, resolveTargetTab still targets the website!
+  assert.equal(fake.host.activeTab()?.url, POPOUT_URL);
+  assert.equal(engine.resolveTargetTab()?.url, "https://www.wikipedia.org/wiki/Boost");
+
+  // Toggle while popped docks back and closes the popped-out window tab.
   const opensBefore = engine.panelOpens();
   assert.equal(await engine.togglePanel(), false);
   assert.equal(engine.isPopped(), false);
-  assert.equal(fake.slots.size, 1);
-  assert.equal([...fake.slots.values()][0].slot, "content.root");
-  assert.equal([...fake.slots.values()][0].mode, "wrap");
-  assert.equal(([...fake.slots.values()][0].props as { windowId?: string; popped?: boolean }).windowId, "win-1");
-  assert.equal(([...fake.slots.values()][0].props as { windowId?: string; popped?: boolean }).popped, false);
+  assert.equal(fake.docks.size, 1);
+  assert.equal(fake.closedTabs.length, 1);
   assert.equal(engine.panelOpens(), opensBefore + 1);
 
-  // Pop out again, then dock back explicitly.
+  // Pop out again, calling popOut twice focuses the existing window instead of opening a second.
   assert.equal(await engine.popOut(), true);
+  assert.equal(await engine.popOut(), true);
+  assert.equal(fake.openedWindows.length, 2);
+  assert.equal(fake.focusedTabs.length, 1);
+
+  // Explicit dockBack restores dock and closes the popout tab.
   assert.equal(await engine.dockBack(), true);
   assert.equal(engine.isPopped(), false);
-  assert.equal(fake.slots.size, 1);
-  assert.equal([...fake.slots.values()][0].slot, "content.root");
-  assert.equal([...fake.slots.values()][0].mode, "wrap");
-  assert.equal(([...fake.slots.values()][0].props as { windowId?: string; popped?: boolean }).windowId, "win-1");
-  assert.equal(([...fake.slots.values()][0].props as { windowId?: string; popped?: boolean }).popped, false);
+  assert.equal(fake.docks.size, 1);
 
-  // Pop out and close explicitly (including via mountId): leaves zero live slots.
+  // Pop out and close explicitly: leaves zero docks and zero popout tabs.
   assert.equal(await engine.popOut(), true);
-  const popMountId = ([...fake.slots.values()][0].props as { mountId?: number }).mountId;
-  assert.equal(typeof popMountId, "number");
-  assert.equal(await engine.closePopped("win-1", popMountId), true);
+  assert.equal(await engine.closePopped(), true);
+  assert.equal(fake.docks.size, 0);
   assert.equal(fake.slots.size, 0);
   assert.equal(engine.panelOpen(), false);
   assert.equal(engine.isPopped(), false);
 });
 
-test("concurrent popOut, tab switches, and closePopped never leak an orphaned mount", async () => {
+test("concurrent popOut and closePanel never leak an orphaned dock mount", async () => {
   const fake = fakeHost();
-  const baseRegisterSlot = fake.host.registerSlot;
-  fake.host.registerSlot = async (options) => {
+  const baseRegisterDock = fake.host.registerDock;
+  fake.host.registerDock = async (options) => {
     await new Promise((resolve) => setTimeout(resolve, 10));
-    return baseRegisterSlot(options);
+    return baseRegisterDock(options);
   };
   const engine = createEngine(fake.host);
   await engine.init();
   await engine.openPanel();
 
-  // Fire overlapping popOut + tab switch sync + closePopped concurrently.
-  const p1 = engine.popOut("win-1");
-  fake.tabs[0].active = false;
-  fake.tabs[1].active = true;
+  const p1 = engine.popOut();
   const p2 = engine.syncWindowPanels();
-  const p3 = engine.closePopped("win-1");
+  const p3 = engine.closePopped();
   await Promise.all([p1, p2, p3]);
 
+  assert.equal(fake.docks.size, 0);
   assert.equal(fake.slots.size, 0);
-  assert.equal(engine.panelOpen("win-1"), false);
-  assert.equal(engine.isPopped("win-1"), false);
+  assert.equal(engine.panelOpen(), false);
+  assert.equal(engine.isPopped(), false);
 });
 
-test("panels are scoped per window, follow tab switches, and allow multiple windows simultaneously", async () => {
+test("dock panel toggles cleanly without auto-opening on init and never uses content.root", async () => {
   const fake = fakeHost();
-  fake.tabs.push({
-    id: "tab-w2",
-    windowId: "win-2",
-    url: "https://github.com/",
-    title: "GitHub",
-    favicon: null,
-    active: true,
-  });
   const engine = createEngine(fake.host);
   await engine.init();
 
-  // Neither window auto-opens on init.
-  assert.deepEqual(engine.openWindowIds(), []);
+  // Never auto-opens on init.
+  assert.equal(engine.panelOpen(), false);
+  assert.equal(fake.docks.size, 0);
   assert.equal(fake.slots.size, 0);
 
-  // Open Boosts in win-1 only — win-2 stays clean.
+  // Toggle opens dock; toggle again closes it.
   assert.equal(await engine.togglePanel(), true);
-  assert.deepEqual(engine.openWindowIds(), ["win-1"]);
-  assert.equal(engine.panelOpen("win-1"), true);
-  assert.equal(engine.panelOpen("win-2"), false);
-  assert.equal(fake.slots.size, 1);
+  assert.equal(engine.panelOpen(), true);
+  assert.equal(fake.docks.size, 1);
+  assert.equal(fake.slots.size, 0);
 
-  // Focus win-2 and open Boosts there too: both windows now have independent panels.
-  fake.setActiveTabIndex(2);
-  assert.equal(await engine.togglePanel(), true);
-  assert.deepEqual(engine.openWindowIds().sort(), ["win-1", "win-2"]);
-  assert.equal(fake.slots.size, 2);
-  const keys = [...fake.slots.values()].map((s) => s.key).sort();
-  assert.deepEqual(keys, ["tab-1", "tab-w2"]);
-
-  // Switching tabs inside win-1 moves only win-1's overlay key to tab-2.
-  fake.tabs[0].active = false;
-  fake.tabs[1].active = true;
-  await engine.syncWindowPanels();
-  const keysAfterSwitch = [...fake.slots.values()].map((s) => s.key).sort();
-  assert.deepEqual(keysAfterSwitch, ["tab-2", "tab-w2"]);
-
-  // Closing win-2's panel leaves win-1's panel open.
-  assert.equal(await engine.closePanel("win-2"), true);
-  assert.deepEqual(engine.openWindowIds(), ["win-1"]);
-  assert.equal(fake.slots.size, 1);
-  assert.equal([...fake.slots.values()][0].key, "tab-2");
+  assert.equal(await engine.togglePanel(), false);
+  assert.equal(engine.panelOpen(), false);
+  assert.equal(fake.docks.size, 0);
 });
 
 test("remove deletes files and registrations", async () => {
@@ -598,17 +606,17 @@ test("sidebar width and side persist and clamp cleanly", async () => {
   assert.equal(engine.sidebarWidth(), 280);
 });
 
-test("isMountLive tracks live panel mounts accurately", async () => {
+test("isMountLive tracks live dock mounts accurately", async () => {
   const fake = fakeHost();
   const engine = createEngine(fake.host);
   await engine.init();
   assert.equal(engine.isMountLive(999), false);
 
-  await engine.openPanel("win-1");
-  const mountId = ([...fake.slots.values()][0].props as { mountId: number }).mountId;
+  await engine.openPanel();
+  const mountId = ([...fake.docks.values()][0].props as { mountId: number }).mountId;
   assert.equal(engine.isMountLive(mountId), true);
 
-  await engine.closePanel("win-1");
+  await engine.closePanel();
   assert.equal(engine.isMountLive(mountId), false);
 });
 
@@ -851,13 +859,16 @@ test("multi-space windows prefer host.activeTab() over another space's active ta
 
   const engine = createEngine(fake.host);
   await engine.init();
+  assert.equal(engine.resolveTargetTab("win-1")?.id, "tab-1");
   assert.equal(await engine.openPanel(), true);
-  assert.equal([...fake.slots.values()][0].key, "tab-1");
+  assert.equal(fake.docks.size, 1);
+  assert.equal(fake.slots.size, 0);
 
-  // syncWindowPanels should keep the mount on tab-1, NOT bounce to tab-space-a.
+  // syncWindowPanels keeps the active web tab tracked without touching slots.
   await engine.syncWindowPanels();
-  assert.equal(fake.slots.size, 1);
-  assert.equal([...fake.slots.values()][0].key, "tab-1");
+  assert.equal(engine.resolveTargetTab("win-1")?.id, "tab-1");
+  assert.equal(fake.docks.size, 1);
+  assert.equal(fake.slots.size, 0);
 });
 
 test("onBoostsChanged fires only on real changes and syncWindowPanels uses O(1) fast path", async () => {

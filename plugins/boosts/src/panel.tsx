@@ -1,12 +1,10 @@
 // Boosts panel: site card, boost library, and the CSS-first editor.
-// Renders in the dock, or popped out as a floating card in the
-// content.overlay slot. Boosts are plain files on disk (boost.json +
-// styles.css + script.js); every control writes through the engine, and
-// external file edits flow back in through the folder watch + a poll.
+// Renders in Ardia's native dock rail, in a popped-out standalone window
+// (ardia://plugin/boosts/panel), or in the page menu popover — never wrapping
+// <NativeSlot /> so hovering or updating panel state never touches the webpage.
 
 import type { ViewContext } from "ardia/ui";
-import { Favicon, LiquidGlass, Modal, NativeSlot, TextInput } from "ardia/widgets";
-import { active, list } from "ardia/tabs";
+import { Favicon, Modal, TextInput } from "ardia/widgets";
 import { readText, writeText } from "ardia/clipboard";
 import {
   CSS_PRESETS,
@@ -176,47 +174,30 @@ function Disclosure(props: { title: string; hint?: string; open: boolean; onTogg
 
 // ---------- panel ----------
 
-const DEFAULT_GEOM = { x: 12, y: 12, w: 384, h: 600 };
-
 export default function BoostsPanel(
-  props: { windowId?: string; popped?: boolean; mountId?: number },
-  cx: ViewContext<{ windowId?: string; popped?: boolean; mountId?: number }>,
+  props: { mode?: "dock" | "popout" | "page"; mountId?: number },
+  cx: ViewContext<{ mode?: "dock" | "popout" | "page"; mountId?: number }>,
 ) {
-  const windowId = typeof props.windowId === "string" && props.windowId ? props.windowId : undefined;
-  const popped = props.popped === true;
+  const mode = props.mode ?? "dock";
+  const isDock = mode === "dock";
+  const isPopout = mode === "popout";
   const mountId = typeof props.mountId === "number" ? props.mountId : undefined;
+  const watchKey = isPopout ? "popout" : isDock ? "dock" : "page";
   const [dismissed, setDismissed] = cx.useState<boolean>(false);
   const [boosts, setBoosts] = cx.useState<Boost[]>(() => engine.list());
   const boostsRef = cx.useRef<Boost[]>(boosts);
   boostsRef.current = boosts;
-  // The open page: when mounted for a specific window, follow that window's
-  // own active tab so multiple windows can inspect different websites at once.
+  // The active website: resolves the focused web tab (or the most recently
+  // active web tab when the popped-out Boosts window itself has focus).
   const diagRef = cx.useRef<{ activeUrl: string; tabs: number }>({ activeUrl: "", tabs: -1 });
   const detectTab = (): TabLike | null => {
-    const direct = active() as TabLike | null;
-    if (direct && (!windowId || windowId === "__default__" || direct.windowId === windowId)) {
-      diagRef.current = { activeUrl: direct.url ?? "", tabs: -1 };
-      return direct;
+    const resolved = engine.resolveTargetTab() as TabLike | null;
+    if (resolved) {
+      diagRef.current = { activeUrl: resolved.url ?? "", tabs: -1 };
+      return resolved;
     }
-    const all = ((list() as TabLike[]) ?? []).filter((entry) => entry && entry.url);
-    if (windowId && windowId !== "__default__") {
-      const inWindow = all.filter((entry) => entry.windowId === windowId);
-      const activeInWindow = inWindow.find((entry) => entry.active);
-      if (activeInWindow) {
-        diagRef.current = { activeUrl: activeInWindow.url ?? "", tabs: -1 };
-        return activeInWindow;
-      }
-      if (inWindow.length > 0) {
-        inWindow.sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0));
-        diagRef.current = { activeUrl: inWindow[0].url ?? "", tabs: -1 };
-        return inWindow[0];
-      }
-    }
-    diagRef.current = { activeUrl: "", tabs: all.length };
-    const actives = all.filter((entry) => entry.active);
-    const pool = actives.length > 0 ? actives : all;
-    pool.sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0));
-    return pool[0] ?? null;
+    diagRef.current = { activeUrl: "", tabs: realHost.listTabs().length };
+    return null;
   };
   const tabRenderKey = (entry: TabLike | null, currentBoosts: Boost[]): string => {
     if (!entry) return "";
@@ -283,56 +264,7 @@ export default function BoostsPanel(
   const [listOpen, setListOpen] = cx.useState<boolean>(false);
   const [editorOpen, setEditorOpen] = cx.useState<boolean>(false);
   const [openSection, setOpenSection] = cx.useState<"color" | "type" | "zap" | "rules" | "css" | "js" | "none">("color");
-  const [sidebarWidth, setSidebarWidthState] = cx.useState<number>(() => engine.sidebarWidth());
-  const sidebarWidthRef = cx.useRef<number>(sidebarWidth);
-  const setSidebarWidth = (next: number) => {
-    sidebarWidthRef.current = next;
-    setSidebarWidthState(next);
-  };
   const [sidebarSide, setSidebarSideState] = cx.useState<"left" | "right">(() => engine.sidebarSide());
-  const resizeRef = cx.useRef<{ sx: number; w0: number; side: "left" | "right"; startedAt: number } | null>(null);
-  const [resizing, setResizing] = cx.useState<boolean>(false);
-  const initGeom = (): { x: number; y: number; w: number; h: number } => {
-    const saved = engine.settings().popGeom;
-    if (
-      saved &&
-      Number.isFinite(saved.x) &&
-      Number.isFinite(saved.y) &&
-      Number.isFinite(saved.w) &&
-      Number.isFinite(saved.h) &&
-      saved.x >= 0 &&
-      saved.x <= 2000 &&
-      saved.y >= 0 &&
-      saved.y <= 1200
-    ) {
-      return {
-        x: Math.round(saved.x),
-        y: Math.round(saved.y),
-        w: Math.min(720, Math.max(300, Math.round(saved.w))),
-        h: Math.min(1000, Math.max(320, Math.round(saved.h))),
-      };
-    }
-    return { ...DEFAULT_GEOM };
-  };
-  const [geom, setGeomState] = cx.useState<{ x: number; y: number; w: number; h: number }>(initGeom);
-  const geomRef = cx.useRef<{ x: number; y: number; w: number; h: number }>(geom);
-  const setGeom = (next: { x: number; y: number; w: number; h: number }) => {
-    geomRef.current = next;
-    setGeomState(next);
-  };
-  const dragRef = cx.useRef<{
-    mode: "move" | "resize" | "resize-e" | "resize-s";
-    sx: number;
-    sy: number;
-    x0: number;
-    y0: number;
-    w0: number;
-    h0: number;
-    active: boolean;
-    startedAt: number;
-  } | null>(null);
-  const [dragging, setDragging] = cx.useState<boolean>(false);
-  const lastMoveCommitRef = cx.useRef<number>(0);
   const wired = cx.useRef<boolean>(false);
   const wiringGen = cx.useRef<number>(0);
   const statusTimer = cx.useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -354,8 +286,8 @@ export default function BoostsPanel(
   const allOff = engine.settings().allOff === true;
   const onCount = boosts.filter((boost) => boost.enabled).length;
   watchedIdRef.current = activeWatchBoost?.id ?? null;
-  if (windowId || popped) {
-    engine.setWatchedBoost(!dismissed && watchMode ? watchedIdRef.current : null, windowId);
+  if (isDock || isPopout) {
+    engine.setWatchedBoost(!dismissed && watchMode ? watchedIdRef.current : null, watchKey);
   }
 
   const cleanupTimers = () => {
@@ -489,7 +421,6 @@ export default function BoostsPanel(
       if (event.kind === "updated") {
         const changedTab = event.tab;
         if (changedTab && typeof changedTab === "object") {
-          if (windowId && windowId !== "__default__" && changedTab.windowId && changedTab.windowId !== windowId) return;
           if (changedTab.id && tabRef.current?.id && changedTab.id !== tabRef.current.id) return;
         }
         setTabIfChanged(detectTab());
@@ -561,7 +492,7 @@ export default function BoostsPanel(
     if (!boost) return;
     try {
       setPicking(mode);
-      await engine.startPick(boost.id, mode, windowId);
+      await engine.startPick(boost.id, mode, tabRef.current?.windowId);
       say(mode === "zap" ? "Reloading the tab — click elements to hide them." : mode === "copy" ? "Reloading the tab — click an element to copy its styles." : "Reloading the tab — click an element to style it.", "info");
     } catch (error) {
       setPicking(null);
@@ -594,142 +525,17 @@ export default function BoostsPanel(
     ...(boost.rules.length > 0 ? [`${boost.rules.length} rule${boost.rules.length === 1 ? "" : "s"}`] : []),
   ];
 
-  const resizeStart = (payload: { x: number; y: number }) => {
-    if (!windowId || popped || typeof payload?.x !== "number") return;
-    resizeRef.current = { sx: payload.x, w0: sidebarWidthRef.current, side: sidebarSide, startedAt: Date.now() };
-    lastMoveCommitRef.current = 0;
-    setResizing(true);
-  };
-  const resizeMove = (payload: { x: number; y: number; buttons?: number }) => {
-    const drag = resizeRef.current;
-    if (!drag || typeof payload?.x !== "number") return;
-    if (typeof payload.buttons === "number" && payload.buttons === 0) {
-      resizeEnd();
-      return;
-    }
-    const dx = payload.x - drag.sx;
-    const raw = drag.side === "right" ? drag.w0 - dx : drag.w0 + dx;
-    const next = Math.min(640, Math.max(280, Math.round(raw)));
-    if (next === sidebarWidthRef.current) return;
-    sidebarWidthRef.current = next;
-    const now = Date.now();
-    if (now - lastMoveCommitRef.current < 24) return;
-    lastMoveCommitRef.current = now;
-    setSidebarWidthState(next);
-  };
-  const resizeEnd = () => {
-    if (!resizeRef.current && !resizing) return;
-    resizeRef.current = null;
-    setSidebarWidthState(sidebarWidthRef.current);
-    setResizing(false);
-    void engine.setSidebarWidth(sidebarWidthRef.current);
-  };
-
-  const dragStart =
-    (mode: "move" | "resize" | "resize-e" | "resize-s") =>
-    (payload: { x: number; y: number }) => {
-      if (!popped || typeof payload?.x !== "number" || typeof payload?.y !== "number") return;
-      const g = geomRef.current;
-      const immediate = mode !== "move";
-      dragRef.current = {
-        mode,
-        sx: payload.x,
-        sy: payload.y,
-        x0: g.x,
-        y0: g.y,
-        w0: g.w,
-        h0: g.h,
-        active: immediate,
-        startedAt: Date.now(),
-      };
-      lastMoveCommitRef.current = 0;
-      setDragging(true);
-    };
-  const dragMove = (payload: { x: number; y: number; buttons?: number }) => {
-    const drag = dragRef.current;
-    if (!drag || typeof payload?.x !== "number" || typeof payload?.y !== "number") return;
-    if (typeof payload.buttons === "number" && payload.buttons === 0) {
-      dragEnd();
-      return;
-    }
-    const dx = payload.x - drag.sx;
-    const dy = payload.y - drag.sy;
-    if (!drag.active) {
-      if (Math.abs(dx) < 3 && Math.abs(dy) < 3) return;
-      drag.active = true;
-    }
-    let next = geomRef.current;
-    if (drag.mode === "move") {
-      next = {
-        x: Math.max(0, Math.min(2000, Math.round(drag.x0 + dx))),
-        y: Math.max(0, Math.min(1200, Math.round(drag.y0 + dy))),
-        w: drag.w0,
-        h: drag.h0,
-      };
-    } else if (drag.mode === "resize") {
-      next = {
-        x: drag.x0,
-        y: drag.y0,
-        w: Math.max(300, Math.min(720, Math.round(drag.w0 + dx))),
-        h: Math.max(320, Math.min(1000, Math.round(drag.h0 + dy))),
-      };
-    } else if (drag.mode === "resize-e") {
-      next = {
-        x: drag.x0,
-        y: drag.y0,
-        w: Math.max(300, Math.min(720, Math.round(drag.w0 + dx))),
-        h: drag.h0,
-      };
-    } else {
-      next = {
-        x: drag.x0,
-        y: drag.y0,
-        w: drag.w0,
-        h: Math.max(320, Math.min(1000, Math.round(drag.h0 + dy))),
-      };
-    }
-    if (
-      next.x === geomRef.current.x &&
-      next.y === geomRef.current.y &&
-      next.w === geomRef.current.w &&
-      next.h === geomRef.current.h
-    ) {
-      return;
-    }
-    geomRef.current = next;
-    const now = Date.now();
-    if (now - lastMoveCommitRef.current < 16) return;
-    lastMoveCommitRef.current = now;
-    setGeomState(next);
-  };
-  const dragEnd = () => {
-    const active = dragRef.current?.active === true;
-    if (!dragRef.current && !dragging) return;
-    dragRef.current = null;
-    if (active) setGeomState(geomRef.current);
-    setDragging(false);
-    if (active) void engine.setPopGeom(geomRef.current);
-  };
-
   const closeThisPanel = () => {
     cleanupTimers();
-    dragRef.current = null;
-    resizeRef.current = null;
-    setDragging(false);
-    setResizing(false);
     setDismissed(true);
-    void (popped ? engine.closePopped(windowId, mountId) : engine.closePanel(windowId, mountId));
+    void (isPopout ? engine.closePopped(undefined, mountId) : engine.closePanel(undefined, mountId));
   };
 
   const header = (
-    <div class="relative shrink-0">
-      <LiquidGlass radius={0} />
-      <div class="relative flex flex-col gap-1 px-3 py-1.5 border-b border-border">
+    <div class="shrink-0 bg-surface border-b border-border">
+      <div class="flex flex-col gap-1 px-3 py-1.5">
         <div class="flex flex-row items-center gap-1.5">
-          <div
-            class={`flex-1 min-w-0 ${popped ? (dragging ? "cursor-grabbing" : "cursor-grab") : ""}`}
-            onMouseDown={popped ? dragStart("move") : undefined}
-          >
+          <div class="flex-1 min-w-0">
             <div class="truncate text-sm font-semibold">Boosts</div>
             <div class="text-xs text-muted truncate">
               {`${tabHost ? `for ${tabHost}` : "site styles"} · ${onCount} on`}
@@ -747,9 +553,9 @@ export default function BoostsPanel(
               }}
             />
           </div>
-          {popped ? (
-            <Btn label="Dock" quiet onClick={() => void engine.dockBack(windowId)} />
-          ) : windowId ? (
+          {isPopout ? (
+            <Btn label="Dock" quiet onClick={() => void engine.dockBack()} />
+          ) : isDock ? (
             <div class="flex flex-row items-center gap-1 shrink-0">
               <Btn
                 label={sidebarSide === "right" ? "Left" : "Right"}
@@ -760,10 +566,10 @@ export default function BoostsPanel(
                   void engine.setSidebarSide(next);
                 }}
               />
-              <Btn label="Pop out" quiet onClick={() => void engine.popOut(windowId)} />
+              <Btn label="Pop out" quiet onClick={() => void engine.popOut()} />
             </div>
           ) : null}
-          {windowId || popped ? <Btn label="Close" quiet onClick={closeThisPanel} /> : null}
+          {isDock || isPopout ? <Btn label="Close" quiet onClick={closeThisPanel} /> : null}
         </div>
         {status.text ? (
           <div class="flex flex-row items-center gap-2">
@@ -1668,129 +1474,11 @@ export default function BoostsPanel(
     ) : null;
 
   if (dismissed) {
-    return windowId || popped ? (
-      <div class="size-full">
-        <NativeSlot />
-      </div>
-    ) : (
-      <div />
-    );
-  }
-
-  if (popped) {
-    const box = `left-[${Math.round(geom.x)}px] top-[${Math.round(geom.y)}px] w-[${Math.round(geom.w)}px] h-[${Math.round(geom.h)}px]`;
-    const dragCursor =
-      dragRef.current?.mode === "resize-e"
-        ? "cursor-ew-resize"
-        : dragRef.current?.mode === "resize-s"
-          ? "cursor-ns-resize"
-          : "cursor-grabbing";
-    return (
-      <div
-        class="relative size-full"
-        onKeyDown={
-          dragging
-            ? (payload) => {
-                if (payload.key === "escape") dragEnd();
-              }
-            : undefined
-        }
-      >
-        <div class="size-full">
-          <NativeSlot />
-        </div>
-        <div
-          class={`absolute flex flex-col ${box} rounded-2xl border border-border bg-surface text-foreground shadow-lg overflow-hidden`}
-          onClick={() => {}}
-        >
-          {header}
-          {body}
-          <div
-            class="absolute top-14 bottom-7 right-0 w-1.5 cursor-ew-resize"
-            onMouseDown={dragStart("resize-e")}
-          />
-          <div
-            class="absolute left-4 right-7 bottom-0 h-1.5 cursor-ns-resize"
-            onMouseDown={dragStart("resize-s")}
-          />
-          <div
-            class={`absolute bottom-0 right-0 size-7 ${dragging ? "cursor-grabbing" : "cursor-grab"} flex flex-row items-end justify-end bg-surface border-t border-l border-accent rounded-lg`}
-            onMouseDown={dragStart("resize")}
-          >
-            <div class="text-xs text-accent pr-1 pb-0.5">◢</div>
-          </div>
-          {modal}
-        </div>
-        {dragging ? (
-          <div
-            class={`absolute inset-0 ${dragCursor}`}
-            onMouseDown={() => {
-              if (!dragRef.current || Date.now() - dragRef.current.startedAt > 120) dragEnd();
-            }}
-            onMouseMove={dragMove}
-            onMouseUp={dragEnd}
-          />
-        ) : null}
-      </div>
-    );
-  }
-
-  if (windowId) {
-    const splitter = (
-      <div
-        class={`w-2 shrink-0 h-full cursor-ew-resize ${
-          resizing
-            ? "bg-accent"
-            : sidebarSide === "right"
-              ? "bg-background border-l border-border hover:bg-accent"
-              : "bg-background border-r border-border hover:bg-accent"
-        }`}
-        onMouseDown={resizeStart}
-      />
-    );
-    const sidebar = (
-      <div
-        class={`w-[${Math.round(sidebarWidth)}px] shrink-0 h-full bg-background text-foreground flex flex-col overflow-hidden`}
-      >
-        {header}
-        {body}
-        {modal}
-      </div>
-    );
-    return (
-      <div
-        class="relative flex flex-row size-full"
-        onKeyDown={
-          resizing
-            ? (payload) => {
-                if (payload.key === "escape") resizeEnd();
-              }
-            : undefined
-        }
-      >
-        {sidebarSide === "left" ? sidebar : null}
-        {sidebarSide === "left" ? splitter : null}
-        <div class="flex-1 min-w-0 h-full">
-          <NativeSlot />
-        </div>
-        {sidebarSide === "right" ? splitter : null}
-        {sidebarSide === "right" ? sidebar : null}
-        {resizing ? (
-          <div
-            class="absolute inset-0 cursor-ew-resize"
-            onMouseDown={() => {
-              if (!resizeRef.current || Date.now() - resizeRef.current.startedAt > 120) resizeEnd();
-            }}
-            onMouseMove={resizeMove}
-            onMouseUp={resizeEnd}
-          />
-        ) : null}
-      </div>
-    );
+    return <div />;
   }
 
   return (
-    <div class="flex flex-col h-full bg-background text-foreground">
+    <div class="flex flex-col size-full bg-background text-foreground overflow-hidden">
       {header}
       {body}
       {modal}
@@ -1798,6 +1486,10 @@ export default function BoostsPanel(
   );
 }
 
-export function PagePanel(props: {}, cx: ViewContext<{}>) {
-  return BoostsPanel(props, cx);
+export function PagePanel(_props: {}, cx: ViewContext<{}>) {
+  return BoostsPanel({ mode: "page" }, cx as unknown as ViewContext<{ mode?: "dock" | "popout" | "page"; mountId?: number }>);
+}
+
+export function PopoutPanel(_props: {}, cx: ViewContext<{}>) {
+  return BoostsPanel({ mode: "popout" }, cx as unknown as ViewContext<{ mode?: "dock" | "popout" | "page"; mountId?: number }>);
 }

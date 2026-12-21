@@ -24,9 +24,19 @@ function wireWatchEvents(): void {
   });
 }
 
-function toTab(tab: { id: string; windowId?: string; url: string; title: string; favicon?: string | null; active?: boolean } | null): TabLike | null {
+function toTab(
+  tab: { id: string; windowId?: string; url: string; title: string; favicon?: string | null; active?: boolean; lastActiveAt?: number } | null,
+): TabLike | null {
   if (!tab) return null;
-  return { id: tab.id, windowId: tab.windowId, url: tab.url, title: tab.title, favicon: tab.favicon ?? null, active: tab.active };
+  return {
+    id: tab.id,
+    windowId: tab.windowId,
+    url: tab.url,
+    title: tab.title,
+    favicon: tab.favicon ?? null,
+    active: tab.active,
+    lastActiveAt: tab.lastActiveAt,
+  };
 }
 
 export const realHost: Host = {
@@ -78,9 +88,21 @@ export const realHost: Host = {
   listRegistrations: () => listScripts(),
   applyForSite: (site, spec) => applyForSite(site, spec),
   activeTab: () => toTab(active()),
-  listTabs: () => ((listTabsHost() ?? []) as { id: string; windowId?: string; url: string; title: string; favicon?: string | null; active?: boolean }[]).map((tab) => toTab(tab)).filter((tab): tab is TabLike => tab !== null),
+  listTabs: () =>
+    ((listTabsHost() ?? []) as { id: string; windowId?: string; url: string; title: string; favicon?: string | null; active?: boolean; lastActiveAt?: number }[])
+      .map((tab) => toTab(tab))
+      .filter((tab): tab is TabLike => tab !== null),
   reloadTab: async (tabId) => {
     await call("tabs.reload", { tab: tabId });
+  },
+  openWindow: async (url) => {
+    await call("open_window", { urls: [url] });
+  },
+  focusTab: async (tabId) => {
+    await call("tabs.focus", { tab: tabId });
+  },
+  closeTab: async (tabId) => {
+    await call("close_tab", { tab: tabId });
   },
   broadcast: (topic, payload) => broadcast(topic, payload),
   notify: (title, body) => notify(title, body),

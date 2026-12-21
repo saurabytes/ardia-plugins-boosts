@@ -53,6 +53,13 @@
         "mode": "append",
         "slot": "menus.page",
         "view": "src/panel.tsx"
+      },
+      {
+        "export": "PopoutPanel",
+        "key": "boosts/panel",
+        "mode": "replace",
+        "slot": "page.root",
+        "view": "src/panel.tsx"
       }
     ]
   },
@@ -61,5 +68,5 @@
   "main": "src/main.ts",
   "manifest": 3,
   "name": "Boosts",
-  "version": "0.1.19"
+  "version": "0.1.20"
 }
