@@ -1,6 +1,6 @@
 // Boosts panel: site card, boost library, and the CSS-first editor.
-// Renders in Ardia's native dock rail, in a popped-out standalone window
-// (ardia://plugin/boosts/panel), or in the page menu popover — never wrapping
+// Renders per-window in a native Ardia split pane (ardia://plugin/boosts/panel-N),
+// in a popped-out standalone window, or in the page menu popover — never wrapping
 // <NativeSlot /> so hovering or updating panel state never touches the webpage.
 
 import type { ViewContext } from "ardia/ui";
@@ -175,23 +175,24 @@ function Disclosure(props: { title: string; hint?: string; open: boolean; onTogg
 // ---------- panel ----------
 
 export default function BoostsPanel(
-  props: { mode?: "dock" | "popout" | "page"; mountId?: number },
-  cx: ViewContext<{ mode?: "dock" | "popout" | "page"; mountId?: number }>,
+  props: { mode?: "split" | "dock" | "popout" | "page"; windowId?: string; mountId?: number },
+  cx: ViewContext<{ mode?: "split" | "dock" | "popout" | "page"; windowId?: string; mountId?: number }>,
 ) {
-  const mode = props.mode ?? "dock";
-  const isDock = mode === "dock";
+  const mode = props.mode ?? "split";
+  const windowId = typeof props.windowId === "string" && props.windowId ? props.windowId : undefined;
+  const isSide = mode === "split" || mode === "dock";
   const isPopout = mode === "popout";
   const mountId = typeof props.mountId === "number" ? props.mountId : undefined;
-  const watchKey = isPopout ? "popout" : isDock ? "dock" : "page";
+  const watchKey = windowId ?? (isPopout ? "popout" : isSide ? "dock" : "page");
   const [dismissed, setDismissed] = cx.useState<boolean>(false);
   const [boosts, setBoosts] = cx.useState<Boost[]>(() => engine.list());
   const boostsRef = cx.useRef<Boost[]>(boosts);
   boostsRef.current = boosts;
-  // The active website: resolves the focused web tab (or the most recently
-  // active web tab when the popped-out Boosts window itself has focus).
+  // The active website for this window (falls back to the last active web tab
+  // when the Boosts pane or popped-out window itself has focus).
   const diagRef = cx.useRef<{ activeUrl: string; tabs: number }>({ activeUrl: "", tabs: -1 });
   const detectTab = (): TabLike | null => {
-    const resolved = engine.resolveTargetTab() as TabLike | null;
+    const resolved = engine.resolveTargetTab(windowId) as TabLike | null;
     if (resolved) {
       diagRef.current = { activeUrl: resolved.url ?? "", tabs: -1 };
       return resolved;
@@ -286,7 +287,7 @@ export default function BoostsPanel(
   const allOff = engine.settings().allOff === true;
   const onCount = boosts.filter((boost) => boost.enabled).length;
   watchedIdRef.current = activeWatchBoost?.id ?? null;
-  if (isDock || isPopout) {
+  if (isSide || isPopout) {
     engine.setWatchedBoost(!dismissed && watchMode ? watchedIdRef.current : null, watchKey);
   }
 
@@ -421,6 +422,7 @@ export default function BoostsPanel(
       if (event.kind === "updated") {
         const changedTab = event.tab;
         if (changedTab && typeof changedTab === "object") {
+          if (windowId && windowId !== "__default__" && changedTab.windowId && changedTab.windowId !== windowId) return;
           if (changedTab.id && tabRef.current?.id && changedTab.id !== tabRef.current.id) return;
         }
         setTabIfChanged(detectTab());
@@ -492,7 +494,7 @@ export default function BoostsPanel(
     if (!boost) return;
     try {
       setPicking(mode);
-      await engine.startPick(boost.id, mode, tabRef.current?.windowId);
+      await engine.startPick(boost.id, mode, windowId ?? tabRef.current?.windowId);
       say(mode === "zap" ? "Reloading the tab — click elements to hide them." : mode === "copy" ? "Reloading the tab — click an element to copy its styles." : "Reloading the tab — click an element to style it.", "info");
     } catch (error) {
       setPicking(null);
@@ -528,7 +530,7 @@ export default function BoostsPanel(
   const closeThisPanel = () => {
     cleanupTimers();
     setDismissed(true);
-    void (isPopout ? engine.closePopped(undefined, mountId) : engine.closePanel(undefined, mountId));
+    void (isPopout ? engine.closePopped(windowId, mountId) : engine.closePanel(windowId, mountId));
   };
 
   const header = (
@@ -554,8 +556,8 @@ export default function BoostsPanel(
             />
           </div>
           {isPopout ? (
-            <Btn label="Dock" quiet onClick={() => void engine.dockBack()} />
-          ) : isDock ? (
+            <Btn label="Dock" quiet onClick={() => void engine.dockBack(windowId)} />
+          ) : isSide ? (
             <div class="flex flex-row items-center gap-1 shrink-0">
               <Btn
                 label={sidebarSide === "right" ? "Left" : "Right"}
@@ -563,13 +565,13 @@ export default function BoostsPanel(
                 onClick={() => {
                   const next = sidebarSide === "right" ? "left" : "right";
                   setSidebarSideState(next);
-                  void engine.setSidebarSide(next);
+                  void engine.setSidebarSide(next, windowId);
                 }}
               />
-              <Btn label="Pop out" quiet onClick={() => void engine.popOut()} />
+              <Btn label="Pop out" quiet onClick={() => void engine.popOut(windowId)} />
             </div>
           ) : null}
-          {isDock || isPopout ? <Btn label="Close" quiet onClick={closeThisPanel} /> : null}
+          {isSide || isPopout ? <Btn label="Close" quiet onClick={closeThisPanel} /> : null}
         </div>
         {status.text ? (
           <div class="flex flex-row items-center gap-2">
@@ -1487,9 +1489,9 @@ export default function BoostsPanel(
 }
 
 export function PagePanel(_props: {}, cx: ViewContext<{}>) {
-  return BoostsPanel({ mode: "page" }, cx as unknown as ViewContext<{ mode?: "dock" | "popout" | "page"; mountId?: number }>);
+  return BoostsPanel({ mode: "page" }, cx as unknown as ViewContext<{ mode?: "split" | "dock" | "popout" | "page"; windowId?: string; mountId?: number }>);
 }
 
 export function PopoutPanel(_props: {}, cx: ViewContext<{}>) {
-  return BoostsPanel({ mode: "popout" }, cx as unknown as ViewContext<{ mode?: "dock" | "popout" | "page"; mountId?: number }>);
+  return BoostsPanel({ mode: "popout" }, cx as unknown as ViewContext<{ mode?: "split" | "dock" | "popout" | "page"; windowId?: string; mountId?: number }>);
 }

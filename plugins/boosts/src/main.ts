@@ -184,17 +184,17 @@ async function main(): Promise<void> {
   // so mounted panel views can subscribe and unsubscribe cleanly with zero
   // zombie listeners on ardia/tabs.
   activeChanged.on((tab?: { id?: string; windowId?: string } | null) => {
-    void engine.syncWindowPanels();
+    void engine.syncWindowPanels({ checkClosed: false });
     engine.notifyTabEvent({ kind: "active", tab });
   });
   updated.on((tab?: { id?: string; windowId?: string } | null) => {
     engine.notifyTabEvent({ kind: "updated", tab });
   });
   closed.on(() => {
-    void engine.syncWindowPanels();
+    void engine.syncWindowPanels({ checkClosed: true });
   });
   opened.on(() => {
-    void engine.syncWindowPanels();
+    void engine.syncWindowPanels({ checkClosed: false });
   });
 
   message.on((event: { topic: string; payload: unknown }) => {

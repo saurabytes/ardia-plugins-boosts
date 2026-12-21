@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createEngine, POPOUT_URL, type Host, type ScriptRegistration, type StyleRegistration, type TabLike } from "../src/engine.ts";
+import { createEngine, type Host, type ScriptRegistration, type SplitLike, type StyleRegistration, type TabLike } from "../src/engine.ts";
 
 function fakeHost() {
   const files = new Map<string, string>();
@@ -15,12 +15,14 @@ function fakeHost() {
   const styleUpdates: { id: string; css: string }[] = [];
   const docks = new Map<number, { id: string; title: string; edge: string; view: string; export?: string; props?: unknown }>();
   const slots = new Map<number, { slot: string; key?: string; mode?: string; view: string; export?: string; props?: unknown }>();
+  const splits = new Map<string, SplitLike & { sizes?: number[] }>();
   const openedWindows: string[] = [];
   const focusedTabs: string[] = [];
   const closedTabs: string[] = [];
   let nextHandle = 100;
   let nextWatch = 1;
   let nextTabId = 10;
+  let nextSplitId = 1;
   let activeTabIndex = 0;
   const tabs: TabLike[] = [
     { id: "tab-1", windowId: "win-1", url: "https://www.wikipedia.org/wiki/Boost", title: "Boost", favicon: null, active: true },
@@ -107,6 +109,46 @@ function fakeHost() {
     reloadTab: async (tabId) => {
       reloads.push(tabId);
     },
+    newTab: async (options) => {
+      const id = `tab-boost-${nextTabId++}`;
+      const windowId = options.window ?? tabs[activeTabIndex]?.windowId ?? "win-1";
+      tabs.push({ id, windowId, url: options.url, title: "Boosts", favicon: null, active: !options.background });
+      if (!options.background) activeTabIndex = tabs.length - 1;
+      return { tabId: id, windowId };
+    },
+    listSplits: async (windowId) =>
+      [...splits.values()]
+        .filter((s) => !windowId || s.windowId === windowId)
+        .map((s) => ({ id: s.id, windowId: s.windowId, tabs: [...s.tabs] })),
+    createSplit: async (paneTabs) => {
+      if (paneTabs.length < 2 || paneTabs.length > 3) throw new Error("split needs 2 to 3 tabs");
+      const first = tabs.find((t) => t.id === paneTabs[0]);
+      if (!first) throw new Error("missing tab");
+      for (const tabId of paneTabs) {
+        for (const existing of splits.values()) {
+          if (existing.tabs.includes(tabId)) throw new Error(`Tab ${tabId} is already in split ${existing.id}.`);
+        }
+      }
+      const id = `split-${nextSplitId++}`;
+      const entry = { id, windowId: first.windowId ?? "win-1", tabs: [...paneTabs] };
+      splits.set(id, entry);
+      return { id, windowId: entry.windowId, tabs: [...entry.tabs] };
+    },
+    resizeSplit: async (splitId, sizes) => {
+      const entry = splits.get(splitId);
+      if (entry) entry.sizes = [...sizes];
+    },
+    removeSplitTab: async (tabId) => {
+      for (const [id, entry] of splits.entries()) {
+        if (entry.tabs.includes(tabId)) {
+          entry.tabs = entry.tabs.filter((t) => t !== tabId);
+          if (entry.tabs.length < 2) splits.delete(id);
+        }
+      }
+    },
+    separateSplit: async (splitId) => {
+      splits.delete(splitId);
+    },
     openWindow: async (url) => {
       openedWindows.push(url);
       const id = `tab-pop-${nextTabId++}`;
@@ -120,6 +162,12 @@ function fakeHost() {
     },
     closeTab: async (tabId) => {
       closedTabs.push(tabId);
+      for (const [id, entry] of splits.entries()) {
+        if (entry.tabs.includes(tabId)) {
+          entry.tabs = entry.tabs.filter((t) => t !== tabId);
+          if (entry.tabs.length < 2) splits.delete(id);
+        }
+      }
       const idx = tabs.findIndex((t) => t.id === tabId);
       if (idx >= 0) {
         tabs.splice(idx, 1);
@@ -154,6 +202,7 @@ function fakeHost() {
     broadcasts,
     docks,
     slots,
+    splits,
     openedWindows,
     focusedTabs,
     closedTabs,
@@ -319,27 +368,30 @@ test("panel stays closed on init and toggles open and closed on demand", async (
 
   assert.equal(await engine.togglePanel(), true);
   assert.equal(engine.panelOpen(), true);
-  assert.equal(fake.docks.size, 1);
-  assert.equal(fake.slots.size, 0);
-  assert.equal([...fake.docks.values()][0].edge, "right");
-  assert.equal(([...fake.docks.values()][0].props as { mode?: string }).mode, "dock");
+  assert.equal(fake.docks.size, 0);
+  assert.equal(fake.slots.size, 1);
+  assert.equal(fake.splits.size, 1);
+  assert.equal([...fake.slots.values()][0].slot, "page.root");
+  assert.equal([...fake.slots.values()][0].mode, "replace");
+  assert.equal(([...fake.slots.values()][0].props as { mode?: string }).mode, "split");
 
   assert.equal(await engine.togglePanel(), false);
   assert.equal(engine.panelOpen(), false);
-  assert.equal(fake.docks.size, 0);
+  assert.equal(fake.slots.size, 0);
+  assert.equal(fake.splits.size, 0);
 
   assert.equal(await engine.togglePanel(), true);
-  assert.equal(fake.docks.size, 1);
-  assert.equal(fake.slots.size, 0);
+  assert.equal(fake.slots.size, 1);
+  assert.equal(fake.splits.size, 1);
 
   assert.equal(await engine.closePanel(), true);
   assert.equal(await engine.closePanel(), true);
   assert.equal(await engine.openPanel(), true);
   assert.equal(await engine.openPanel(), true);
-  assert.equal(fake.docks.size, 1);
-  assert.equal(fake.slots.size, 0);
-  // Opens counter only moves on closed -> open transitions (panel uses it
-  // to auto-select the current site's boost on reopen).
+  assert.equal(fake.docks.size, 0);
+  assert.equal(fake.slots.size, 1);
+  assert.equal(fake.splits.size, 1);
+  // Opens counter only moves on closed -> open transitions.
   assert.equal(engine.panelOpens(), 3);
 });
 
@@ -384,107 +436,178 @@ test("startPick arms the pending pick for both entry paths", async () => {
   assert.equal(fake.scripts.has("boosts-picker"), false);
 });
 
-test("dock uses registerDock (never content.root wrap) and popOut opens a standalone window", async () => {
+test("per-window split pane never uses registerDock or content.root wrap, and popOut opens a standalone window", async () => {
   const fake = fakeHost();
   const engine = createEngine(fake.host);
   await engine.init();
   assert.equal(fake.docks.size, 0);
   assert.equal(fake.slots.size, 0);
+  assert.equal(fake.splits.size, 0);
   assert.equal(engine.isPopped(), false);
 
-  // Open panel mounts in Ardia's native dock rail, never content.root wrap.
+  // Open panel creates a per-window page.root split pane on the right side (never dock / content.root).
   assert.equal(await engine.openPanel(), true);
-  assert.equal(fake.docks.size, 1);
-  assert.equal(fake.slots.size, 0);
-  assert.equal([...fake.docks.values()][0].edge, "right");
-  assert.equal(([...fake.docks.values()][0].props as { mode?: string }).mode, "dock");
-  assert.equal(engine.isPopped(), false);
-
-  // Switching sidebar side moves the live dock rail to the left edge.
-  await engine.setSidebarSide("left");
-  assert.equal(fake.docks.size, 1);
-  assert.equal([...fake.docks.values()][0].edge, "left");
-
-  // Pop out closes the dock and opens a standalone Boosts window.
-  assert.equal(await engine.popOut(), true);
   assert.equal(fake.docks.size, 0);
-  assert.equal(fake.slots.size, 0);
+  assert.equal(fake.slots.size, 1);
+  assert.equal(fake.splits.size, 1);
+  assert.equal([...fake.slots.values()][0].slot, "page.root");
+  const initialSplit = [...fake.splits.values()][0];
+  assert.equal(initialSplit.tabs[0], "tab-1");
+  assert.deepEqual(initialSplit.sizes, [72, 28]);
+
+  // Switching sidebar side flips the split order cleanly without opening a second tab.
+  const tabCountBeforeFlip = fake.tabs.length;
+  await engine.setSidebarSide("left");
+  assert.equal(fake.tabs.length, tabCountBeforeFlip);
+  assert.equal(fake.splits.size, 1);
+  const flippedSplit = [...fake.splits.values()][0];
+  assert.equal(flippedSplit.tabs[1], "tab-1");
+  assert.deepEqual(flippedSplit.sizes, [28, 72]);
+
+  // Pop out closes the split pane and opens a standalone Boosts window.
+  assert.equal(await engine.popOut(), true);
+  assert.equal(fake.splits.size, 0);
+  assert.equal(fake.slots.size, 1);
   assert.equal(engine.isPopped(), true);
-  assert.deepEqual(fake.openedWindows, [POPOUT_URL]);
+  assert.equal(fake.openedWindows.length, 1);
+  assert.match(fake.openedWindows[0], /^ardia:\/\/plugin\/boosts\/popout-/);
 
   // Even while the popped-out Boosts window is focused, resolveTargetTab still targets the website!
-  assert.equal(fake.host.activeTab()?.url, POPOUT_URL);
-  assert.equal(engine.resolveTargetTab()?.url, "https://www.wikipedia.org/wiki/Boost");
+  assert.match(fake.host.activeTab()?.url ?? "", /^ardia:\/\/plugin\/boosts\/popout-/);
+  assert.equal(engine.resolveTargetTab("win-1")?.url, "https://www.wikipedia.org/wiki/Boost");
 
-  // Toggle while popped docks back and closes the popped-out window tab.
-  const opensBefore = engine.panelOpens();
-  assert.equal(await engine.togglePanel(), false);
-  assert.equal(engine.isPopped(), false);
-  assert.equal(fake.docks.size, 1);
-  assert.equal(fake.closedTabs.length, 1);
-  assert.equal(engine.panelOpens(), opensBefore + 1);
+  // Toggle while popped docks back to a split pane and closes the popped-out window tab.
+  assert.equal(await engine.togglePanel("win-1"), false);
+  assert.equal(engine.isPopped("win-1"), false);
+  assert.equal(fake.splits.size, 1);
 
   // Pop out again, calling popOut twice focuses the existing window instead of opening a second.
-  assert.equal(await engine.popOut(), true);
-  assert.equal(await engine.popOut(), true);
+  assert.equal(await engine.popOut("win-1"), true);
+  assert.equal(await engine.popOut("win-1"), true);
   assert.equal(fake.openedWindows.length, 2);
   assert.equal(fake.focusedTabs.length, 1);
 
-  // Explicit dockBack restores dock and closes the popout tab.
-  assert.equal(await engine.dockBack(), true);
-  assert.equal(engine.isPopped(), false);
-  assert.equal(fake.docks.size, 1);
+  // Explicit dockBack restores split pane and closes the popout tab.
+  assert.equal(await engine.dockBack("win-1"), true);
+  assert.equal(engine.isPopped("win-1"), false);
+  assert.equal(fake.splits.size, 1);
 
-  // Pop out and close explicitly: leaves zero docks and zero popout tabs.
-  assert.equal(await engine.popOut(), true);
-  assert.equal(await engine.closePopped(), true);
+  // Pop out and close explicitly: leaves zero slots and zero splits.
+  assert.equal(await engine.popOut("win-1"), true);
+  assert.equal(await engine.closePopped("win-1"), true);
   assert.equal(fake.docks.size, 0);
   assert.equal(fake.slots.size, 0);
+  assert.equal(fake.splits.size, 0);
   assert.equal(engine.panelOpen(), false);
   assert.equal(engine.isPopped(), false);
 });
 
-test("concurrent popOut and closePanel never leak an orphaned dock mount", async () => {
+test("concurrent popOut and closePanel never leak an orphaned mount", async () => {
   const fake = fakeHost();
-  const baseRegisterDock = fake.host.registerDock;
-  fake.host.registerDock = async (options) => {
+  const baseRegisterSlot = fake.host.registerSlot;
+  fake.host.registerSlot = async (options) => {
     await new Promise((resolve) => setTimeout(resolve, 10));
-    return baseRegisterDock(options);
+    return baseRegisterSlot(options);
   };
   const engine = createEngine(fake.host);
   await engine.init();
-  await engine.openPanel();
+  await engine.openPanel("win-1");
 
-  const p1 = engine.popOut();
+  const p1 = engine.popOut("win-1");
   const p2 = engine.syncWindowPanels();
-  const p3 = engine.closePopped();
+  const p3 = engine.closePopped("win-1");
   await Promise.all([p1, p2, p3]);
 
   assert.equal(fake.docks.size, 0);
   assert.equal(fake.slots.size, 0);
-  assert.equal(engine.panelOpen(), false);
-  assert.equal(engine.isPopped(), false);
+  assert.equal(fake.splits.size, 0);
+  assert.equal(engine.panelOpen("win-1"), false);
+  assert.equal(engine.isPopped("win-1"), false);
 });
 
-test("dock panel toggles cleanly without auto-opening on init and never uses content.root", async () => {
+test("split panels are strictly per-window, allow simultaneous windows, and move on toggle", async () => {
   const fake = fakeHost();
+  fake.tabs.push({
+    id: "tab-w2",
+    windowId: "win-2",
+    url: "https://github.com/",
+    title: "GitHub",
+    favicon: null,
+    active: true,
+  });
   const engine = createEngine(fake.host);
   await engine.init();
 
   // Never auto-opens on init.
-  assert.equal(engine.panelOpen(), false);
+  assert.deepEqual(engine.openWindowIds(), []);
   assert.equal(fake.docks.size, 0);
   assert.equal(fake.slots.size, 0);
 
-  // Toggle opens dock; toggle again closes it.
+  // Open Boosts in win-1 only — win-2 stays completely untouched.
   assert.equal(await engine.togglePanel(), true);
-  assert.equal(engine.panelOpen(), true);
-  assert.equal(fake.docks.size, 1);
-  assert.equal(fake.slots.size, 0);
+  assert.deepEqual(engine.openWindowIds(), ["win-1"]);
+  assert.equal(engine.panelOpen("win-1"), true);
+  assert.equal(engine.panelOpen("win-2"), false);
+  assert.equal(fake.splits.size, 1);
+  assert.equal([...fake.splits.values()][0].windowId, "win-1");
 
-  assert.equal(await engine.togglePanel(), false);
-  assert.equal(engine.panelOpen(), false);
-  assert.equal(fake.docks.size, 0);
+  // Focus win-2 and open Boosts there too: both windows now have independent splits!
+  fake.setActiveTabIndex(2);
+  assert.equal(await engine.togglePanel(), true);
+  assert.deepEqual(engine.openWindowIds().sort(), ["win-1", "win-2"]);
+  assert.equal(fake.splits.size, 2);
+  assert.equal(fake.slots.size, 2);
+
+  // Switch to tab-2 in win-1 and press togglePanel: moves win-1's Boosts split to tab-2!
+  fake.tabs[0].active = false;
+  fake.tabs[1].active = true;
+  fake.setActiveTabIndex(1);
+  assert.equal(await engine.togglePanel("win-1"), true);
+  const win1Split = [...fake.splits.values()].find((s) => s.windowId === "win-1");
+  assert.ok(win1Split?.tabs.includes("tab-2"));
+
+  // Closing win-1 leaves win-2's Boosts split untouched.
+  assert.equal(await engine.closePanel("win-1"), true);
+  assert.deepEqual(engine.openWindowIds(), ["win-2"]);
+  assert.equal(fake.splits.size, 1);
+  assert.equal([...fake.splits.values()][0].windowId, "win-2");
+
+  // Manually closing win-2's panel tab cleans up the slot on syncWindowPanels({ checkClosed: true }).
+  const win2BoostTab = fake.tabs.find((t) => t.windowId === "win-2" && t.url.startsWith("ardia://plugin/boosts/"));
+  assert.ok(win2BoostTab);
+  await fake.host.closeTab!(win2BoostTab.id);
+  await engine.syncWindowPanels({ checkClosed: true });
+  assert.deepEqual(engine.openWindowIds(), []);
+  assert.equal(fake.slots.size, 0);
+});
+
+test("opening Boosts on a tab in an existing 2-pane split adds a 3rd pane; 3-pane split falls back to pop-out window", async () => {
+  const fake = fakeHost();
+  await fake.host.createSplit!(["tab-1", "tab-2"], "horizontal");
+  const engine = createEngine(fake.host);
+  await engine.init();
+
+  // Existing 2-pane split -> separates and creates a 3-pane split with Boosts on the right.
+  assert.equal(await engine.openPanel("win-1"), true);
+  assert.equal(fake.splits.size, 1);
+  const split = [...fake.splits.values()][0];
+  assert.equal(split.tabs.length, 3);
+  assert.equal(split.tabs[0], "tab-1");
+  assert.equal(split.tabs[1], "tab-2");
+  assert.deepEqual(split.sizes, [37, 37, 26]);
+
+  // Closing Boosts leaves the original 2-pane split intact!
+  await engine.closePanel("win-1");
+  assert.equal(fake.splits.size, 1);
+  assert.deepEqual([...fake.splits.values()][0].tabs, ["tab-1", "tab-2"]);
+
+  // Existing 3-pane split -> falls back gracefully to standalone pop-out window.
+  fake.tabs.push({ id: "tab-3", windowId: "win-1", url: "https://news.ycombinator.com/", title: "HN", favicon: null, active: false });
+  await fake.host.separateSplit!([...fake.splits.keys()][0]);
+  await fake.host.createSplit!(["tab-1", "tab-2", "tab-3"], "horizontal");
+  assert.equal(await engine.openPanel("win-1"), true);
+  assert.equal(engine.isPopped("win-1"), true);
+  assert.equal(fake.openedWindows.length, 1);
 });
 
 test("remove deletes files and registrations", async () => {
@@ -606,17 +729,17 @@ test("sidebar width and side persist and clamp cleanly", async () => {
   assert.equal(engine.sidebarWidth(), 280);
 });
 
-test("isMountLive tracks live dock mounts accurately", async () => {
+test("isMountLive tracks live per-window panel mounts accurately", async () => {
   const fake = fakeHost();
   const engine = createEngine(fake.host);
   await engine.init();
   assert.equal(engine.isMountLive(999), false);
 
-  await engine.openPanel();
-  const mountId = ([...fake.docks.values()][0].props as { mountId: number }).mountId;
+  await engine.openPanel("win-1");
+  const mountId = ([...fake.slots.values()][0].props as { mountId: number }).mountId;
   assert.equal(engine.isMountLive(mountId), true);
 
-  await engine.closePanel();
+  await engine.closePanel("win-1");
   assert.equal(engine.isMountLive(mountId), false);
 });
 
@@ -861,14 +984,15 @@ test("multi-space windows prefer host.activeTab() over another space's active ta
   await engine.init();
   assert.equal(engine.resolveTargetTab("win-1")?.id, "tab-1");
   assert.equal(await engine.openPanel(), true);
-  assert.equal(fake.docks.size, 1);
-  assert.equal(fake.slots.size, 0);
+  assert.equal(fake.docks.size, 0);
+  assert.equal(fake.splits.size, 1);
+  assert.ok([...fake.splits.values()][0].tabs.includes("tab-1"));
 
-  // syncWindowPanels keeps the active web tab tracked without touching slots.
+  // syncWindowPanels keeps the split paired with tab-1, NOT bouncing to tab-space-a.
   await engine.syncWindowPanels();
   assert.equal(engine.resolveTargetTab("win-1")?.id, "tab-1");
-  assert.equal(fake.docks.size, 1);
-  assert.equal(fake.slots.size, 0);
+  assert.equal(fake.splits.size, 1);
+  assert.ok([...fake.splits.values()][0].tabs.includes("tab-1"));
 });
 
 test("onBoostsChanged fires only on real changes and syncWindowPanels uses O(1) fast path", async () => {

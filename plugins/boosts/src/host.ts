@@ -95,6 +95,31 @@ export const realHost: Host = {
   reloadTab: async (tabId) => {
     await call("tabs.reload", { tab: tabId });
   },
+  newTab: async (options) => {
+    const res = (await call("new_tab", options)) as { tab: string; window: string };
+    return { tabId: res.tab, windowId: res.window };
+  },
+  listSplits: async (windowId) => {
+    const res = (await call("splits.list", windowId ? { window: windowId } : {})) as {
+      id: string;
+      window: string;
+      tabs: string[];
+    }[];
+    return Array.isArray(res) ? res.map((s) => ({ id: s.id, windowId: s.window, tabs: Array.isArray(s.tabs) ? s.tabs : [] })) : [];
+  },
+  createSplit: async (tabs, orientation = "horizontal") => {
+    const res = (await call("splits.create", { tabs, orientation })) as { id: string; window: string; tabs: string[] };
+    return { id: res.id, windowId: res.window, tabs: Array.isArray(res.tabs) ? res.tabs : tabs };
+  },
+  resizeSplit: async (splitId, sizes) => {
+    await call("splits.resize", { split: splitId, sizes });
+  },
+  removeSplitTab: async (tabId) => {
+    await call("splits.removeTab", { tab: tabId });
+  },
+  separateSplit: async (splitId) => {
+    await call("splits.separate", { split: splitId });
+  },
   openWindow: async (url) => {
     await call("open_window", { urls: [url] });
   },

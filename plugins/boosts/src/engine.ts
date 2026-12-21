@@ -28,6 +28,13 @@ import {
 import { PICKER_CODE, PICKER_ID, TOPIC_PICK_START } from "./picker.ts";
 
 export const POPOUT_URL = "ardia://plugin/boosts/panel";
+const BOOSTS_PAGE_PREFIX = "ardia://plugin/boosts/";
+
+export interface SplitLike {
+  id: string;
+  windowId: string;
+  tabs: string[];
+}
 
 export interface TabLike {
   id: string;
@@ -80,6 +87,12 @@ export interface Host {
   activeTab(): TabLike | null;
   listTabs(): TabLike[];
   reloadTab(tabId: string): Promise<void>;
+  newTab?(options: { window?: string; url: string; background?: boolean }): Promise<{ tabId: string; windowId: string }>;
+  listSplits?(windowId?: string): Promise<SplitLike[]>;
+  createSplit?(tabs: string[], orientation?: "horizontal" | "vertical"): Promise<SplitLike>;
+  resizeSplit?(splitId: string, sizes: number[]): Promise<void>;
+  removeSplitTab?(tabId: string): Promise<void>;
+  separateSplit?(splitId: string): Promise<void>;
   openWindow?(url: string): Promise<void>;
   focusTab?(tabId: string): Promise<void>;
   closeTab?(tabId: string): Promise<void>;
@@ -152,17 +165,25 @@ export function createEngine(host: Host) {
   const watchedBoosts = new Map<string, string | null>();
   let lastUpdate: LiveUpdate | null = null;
   const MAX_SUB_WATCHES = 24;
-  interface DockMount {
+  interface WindowPanel {
     mountId: number;
-    handle: number;
-    edge: "left" | "right";
+    windowId: string;
+    pageKey: string;
+    pageUrl: string;
+    slotHandle: number;
+    panelTabId: string;
+    targetTabId: string;
+    splitId: string | null;
+    side: "left" | "right";
+    popped: boolean;
   }
-  let dockMount: DockMount | null = null;
-  const liveMounts = new Map<number, DockMount>();
+  const windowPanels = new Map<string, WindowPanel>();
+  const liveMounts = new Map<number, WindowPanel>();
   let nextMountId = 0;
   let panelOpens = 0;
   let panelOpQueue: Promise<unknown> = Promise.resolve();
-  let lastWebTabRef: TabLike | null = null;
+  const lastWebTabByWindow = new Map<string, TabLike>();
+  let lastWebTabGlobal: TabLike | null = null;
 
   function enqueuePanelOp<T>(fn: () => Promise<T>): Promise<T> {
     const next = panelOpQueue.then(fn, fn);
@@ -173,31 +194,21 @@ export function createEngine(host: Host) {
     return next;
   }
 
-  async function unregisterDockEntry(entry: DockMount): Promise<boolean> {
-    liveMounts.delete(entry.mountId);
-    if (dockMount && dockMount.mountId === entry.mountId) {
-      dockMount = null;
-    }
-    try {
-      return await host.unregisterMount(entry.handle);
-    } catch {
-      return false;
-    }
-  }
-
   const DEFAULT_WINDOW = "__default__";
 
-  function isPopoutUrl(url: string | undefined): boolean {
-    return typeof url === "string" && url.toLowerCase().startsWith(POPOUT_URL);
+  function isBoostsPageUrl(url: string | undefined): boolean {
+    return typeof url === "string" && url.toLowerCase().startsWith(BOOSTS_PAGE_PREFIX);
   }
 
-  function findPopoutTabs(): TabLike[] {
-    return host.listTabs().filter((tab) => isPopoutUrl(tab.url));
+  function windowKeyOf(tab: TabLike | null | undefined): string {
+    return tab?.windowId && tab.windowId.trim() ? tab.windowId : DEFAULT_WINDOW;
   }
 
   function rememberWebTab(tab: TabLike | null | undefined): void {
     if (tab && isWebUrl(tab.url)) {
-      lastWebTabRef = { ...tab };
+      const copy = { ...tab };
+      lastWebTabGlobal = copy;
+      if (tab.windowId) lastWebTabByWindow.set(tab.windowId, copy);
     }
   }
 
@@ -213,10 +224,26 @@ export function createEngine(host: Host) {
     const webTabs = tabs.filter((t) => isWebUrl(t.url));
     if (windowId && windowId !== DEFAULT_WINDOW) {
       const inWindow = webTabs.filter((t) => t.windowId === windowId);
+      const tracked = windowPanels.get(windowId);
+      if (tracked) {
+        const paired = inWindow.find((t) => t.id === tracked.targetTabId);
+        if (paired && paired.active) {
+          rememberWebTab(paired);
+          return paired;
+        }
+      }
       const activeInWindow = inWindow.find((t) => t.active);
       if (activeInWindow) {
         rememberWebTab(activeInWindow);
         return activeInWindow;
+      }
+      const remembered = lastWebTabByWindow.get(windowId);
+      if (remembered) {
+        const stillOpen = inWindow.find((t) => t.id === remembered.id);
+        if (stillOpen) {
+          rememberWebTab(stillOpen);
+          return stillOpen;
+        }
       }
       if (inWindow.length > 0) {
         inWindow.sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0));
@@ -224,8 +251,8 @@ export function createEngine(host: Host) {
         return inWindow[0];
       }
     }
-    if (lastWebTabRef) {
-      const stillOpen = webTabs.find((t) => t.id === lastWebTabRef!.id);
+    if (lastWebTabGlobal) {
+      const stillOpen = webTabs.find((t) => t.id === lastWebTabGlobal!.id);
       if (stillOpen) {
         rememberWebTab(stillOpen);
         return stillOpen;
@@ -238,180 +265,426 @@ export function createEngine(host: Host) {
       rememberWebTab(pool[0]);
       return pool[0];
     }
-    if (direct && !isPopoutUrl(direct.url)) return direct;
-    return tabs.find((t) => t.active && !isPopoutUrl(t.url)) ?? tabs.find((t) => !isPopoutUrl(t.url)) ?? null;
+    if (direct && !isBoostsPageUrl(direct.url)) return direct;
+    return tabs.find((t) => t.active && !isBoostsPageUrl(t.url)) ?? tabs.find((t) => !isBoostsPageUrl(t.url)) ?? null;
   }
 
-  // Native Dock + real pop-out window (zero <NativeSlot /> / content.root wrap):
-  // Ardia's GPUI retained-subtree splicer rebuilds ShellView independently on
-  // hover and setState without re-entering Portal::request_layout, which causes
-  // <NativeSlot /> in content.root wrap to return None and hide/re-render the
-  // webpage on every hover. Mounting in registerDock (for docked sidebars) and
-  // page.root in a real separate window (for Pop out) keeps the panel completely
-  // decoupled from NativeView — zero webpage flicker, zero click blocking, and
-  // native GPU-smooth resizing.
-  async function mountDockUnlocked(edge: "left" | "right"): Promise<boolean> {
-    if (dockMount && dockMount.edge === edge) return true;
-    const hadExisting = Boolean(dockMount);
-    for (const entry of [...liveMounts.values()]) {
-      await unregisterDockEntry(entry);
+  function resolveWindowKey(windowId?: string): string {
+    if (windowId && windowId.trim()) return windowId;
+    const direct = host.activeTab();
+    if (direct && isBoostsPageUrl(direct.url)) {
+      for (const entry of windowPanels.values()) {
+        if (entry.panelTabId === direct.id) return entry.windowId;
+      }
     }
-    const mountId = ++nextMountId;
-    let handle: number;
+    return windowKeyOf(resolveTargetTab());
+  }
+
+  async function disposePanelEntry(entry: WindowPanel): Promise<boolean> {
+    liveMounts.delete(entry.mountId);
+    const current = windowPanels.get(entry.windowId);
+    if (current && current.mountId === entry.mountId) {
+      windowPanels.delete(entry.windowId);
+    }
+    watchedBoosts.delete(entry.windowId);
+    void syncSubWatches();
+    let ok = true;
+    if (entry.panelTabId && host.closeTab) {
+      const stillExists = host.listTabs().some((t) => t.id === entry.panelTabId);
+      if (stillExists) {
+        try {
+          await host.closeTab(entry.panelTabId);
+        } catch {
+          ok = false;
+        }
+      }
+    }
     try {
-      handle = await host.registerDock({
-        id: "boosts.panel",
-        title: "Boosts",
-        edge,
+      await host.unregisterMount(entry.slotHandle);
+    } catch {
+      ok = false;
+    }
+    return ok;
+  }
+
+  async function pairSplitForTab(
+    windowId: string,
+    panelTabId: string,
+    targetTabId: string,
+    side: "left" | "right",
+  ): Promise<string | null> {
+    if (!host.createSplit) return null;
+    const splits = host.listSplits ? await host.listSplits(windowId === DEFAULT_WINDOW ? undefined : windowId) : [];
+    const existingPanelSplit = splits.find((s) => s.tabs.includes(panelTabId));
+    if (existingPanelSplit && host.removeSplitTab) {
+      try {
+        await host.removeSplitTab(panelTabId);
+      } catch {
+        // Ignore if already removed.
+      }
+    }
+    const freshSplits = host.listSplits ? await host.listSplits(windowId === DEFAULT_WINDOW ? undefined : windowId) : splits;
+    const targetSplit = freshSplits.find((s) => s.tabs.includes(targetTabId));
+    let paneTabs: string[];
+    let sizes: number[];
+    if (targetSplit) {
+      const others = targetSplit.tabs.filter((id) => id !== panelTabId);
+      if (others.length >= 3) {
+        return null;
+      }
+      if (host.separateSplit) {
+        await host.separateSplit(targetSplit.id);
+      }
+      paneTabs = side === "left" ? [panelTabId, ...others] : [...others, panelTabId];
+      sizes = others.length === 2 ? (side === "left" ? [26, 37, 37] : [37, 37, 26]) : side === "left" ? [28, 72] : [72, 28];
+    } else {
+      paneTabs = side === "left" ? [panelTabId, targetTabId] : [targetTabId, panelTabId];
+      sizes = side === "left" ? [28, 72] : [72, 28];
+    }
+    const created = await host.createSplit(paneTabs, "horizontal");
+    if (host.resizeSplit) {
+      try {
+        await host.resizeSplit(created.id, sizes);
+      } catch {
+        // Resize is best-effort.
+      }
+    }
+    return created.id;
+  }
+
+  // Per-window native split pane + standalone pop-out window (zero <NativeSlot />):
+  // - Never uses content.root wrap / <NativeSlot />, avoiding Ardia's upstream
+  //   GPUI retained-subtree splicing + Portal bug where hovering or setState
+  //   hides/re-renders the webpage.
+  // - Never uses global registerDock, so opening Boosts in one window leaves
+  //   every other Ardia window completely untouched, and multiple windows can
+  //   run independent Boosts panels simultaneously.
+  async function openSplitPanelUnlocked(wKey: string, targetTab: TabLike, side: "left" | "right"): Promise<boolean> {
+    const existing = windowPanels.get(wKey);
+    const panelTabAlive = existing && host.listTabs().some((t) => t.id === existing.panelTabId);
+    if (existing && panelTabAlive && !existing.popped && existing.targetTabId === targetTab.id && existing.side === side) {
+      return true;
+    }
+    // Reuse existing split tab in this window when switching side or moving to another tab!
+    if (existing && panelTabAlive && !existing.popped && host.createSplit) {
+      try {
+        const splitId = await pairSplitForTab(wKey, existing.panelTabId, targetTab.id, side);
+        if (splitId) {
+          existing.targetTabId = targetTab.id;
+          existing.splitId = splitId;
+          existing.side = side;
+          return true;
+        }
+      } catch {
+        // Fall through to fresh mount if moving failed.
+      }
+    }
+    const hadExisting = Boolean(existing && panelTabAlive);
+    if (existing) {
+      await disposePanelEntry(existing);
+    }
+    if (!host.newTab || !host.createSplit) return false;
+    const mountId = ++nextMountId;
+    const pageKey = `boosts/panel-${mountId}`;
+    const pageUrl = `ardia://plugin/${pageKey}`;
+    let slotHandle: number;
+    try {
+      slotHandle = await host.registerSlot({
+        slot: "page.root",
+        key: pageKey,
+        mode: "replace",
         view: "src/panel.tsx",
         export: "default",
-        props: { mode: "dock", mountId },
+        props: { mode: "split", windowId: wKey, mountId },
       });
     } catch {
       return false;
     }
-    const mounted: DockMount = { mountId, handle, edge };
-    dockMount = mounted;
-    liveMounts.set(mountId, mounted);
-    if (!hadExisting) {
-      panelOpens += 1;
+    let panelTabId = "";
+    try {
+      const opened = await host.newTab({
+        window: wKey === DEFAULT_WINDOW ? undefined : wKey,
+        url: pageUrl,
+        background: true,
+      });
+      panelTabId = opened.tabId;
+      const splitId = await pairSplitForTab(wKey, panelTabId, targetTab.id, side);
+      if (!splitId) {
+        // Active tab is already in a 3-pane split — fall back to a standalone window!
+        if (host.closeTab) {
+          try {
+            await host.closeTab(panelTabId);
+          } catch {
+            // Ignore cleanup error.
+          }
+        }
+        try {
+          await host.unregisterMount(slotHandle);
+        } catch {
+          // Ignore cleanup error.
+        }
+        return openPopoutUnlocked(wKey, targetTab);
+      }
+      const mounted: WindowPanel = {
+        mountId,
+        windowId: wKey,
+        pageKey,
+        pageUrl,
+        slotHandle,
+        panelTabId,
+        targetTabId: targetTab.id,
+        splitId,
+        side,
+        popped: false,
+      };
+      windowPanels.set(wKey, mounted);
+      liveMounts.set(mountId, mounted);
+      if (!hadExisting) panelOpens += 1;
+      return true;
+    } catch {
+      if (panelTabId && host.closeTab) {
+        try {
+          await host.closeTab(panelTabId);
+        } catch {
+          // Ignore cleanup error.
+        }
+      }
+      try {
+        await host.unregisterMount(slotHandle);
+      } catch {
+        // Ignore cleanup error.
+      }
+      return false;
     }
-    return true;
   }
 
-  function openPanel(_windowId?: string, options?: { popped?: boolean }): Promise<boolean> {
-    if (options?.popped) return popOut();
-    return enqueuePanelOp(() => mountDockUnlocked(sidebarSide()));
+  async function openPopoutUnlocked(wKey: string, targetTab: TabLike | null): Promise<boolean> {
+    const existing = windowPanels.get(wKey);
+    const panelTabAlive = existing && host.listTabs().some((t) => t.id === existing.panelTabId);
+    if (existing && panelTabAlive && existing.popped) {
+      if (host.focusTab) {
+        try {
+          await host.focusTab(existing.panelTabId);
+        } catch {
+          // Best-effort focus.
+        }
+      }
+      return true;
+    }
+    if (existing) {
+      await disposePanelEntry(existing);
+    }
+    if (!host.openWindow) return false;
+    const mountId = ++nextMountId;
+    const pageKey = `boosts/popout-${mountId}`;
+    const pageUrl = `ardia://plugin/${pageKey}`;
+    let slotHandle: number;
+    try {
+      slotHandle = await host.registerSlot({
+        slot: "page.root",
+        key: pageKey,
+        mode: "replace",
+        view: "src/panel.tsx",
+        export: "default",
+        props: { mode: "popout", windowId: wKey, mountId },
+      });
+    } catch {
+      return false;
+    }
+    try {
+      await host.openWindow(pageUrl);
+      const popTab = host.listTabs().find((t) => t.url.toLowerCase() === pageUrl.toLowerCase());
+      const mounted: WindowPanel = {
+        mountId,
+        windowId: wKey,
+        pageKey,
+        pageUrl,
+        slotHandle,
+        panelTabId: popTab?.id ?? "",
+        targetTabId: targetTab?.id ?? "",
+        splitId: null,
+        side: sidebarSide(),
+        popped: true,
+      };
+      windowPanels.set(wKey, mounted);
+      liveMounts.set(mountId, mounted);
+      return true;
+    } catch {
+      try {
+        await host.unregisterMount(slotHandle);
+      } catch {
+        // Ignore cleanup error.
+      }
+      return false;
+    }
   }
 
-  async function closeDockUnlocked(mountId?: number): Promise<boolean> {
-    const toRemove = new Map<number, DockMount>();
-    if (dockMount) toRemove.set(dockMount.mountId, dockMount);
+  function openPanel(windowId?: string, options?: { popped?: boolean }): Promise<boolean> {
+    return enqueuePanelOp(async () => {
+      const targetTab = resolveTargetTab(windowId);
+      const wKey = windowId && windowId.trim() ? windowId : windowKeyOf(targetTab);
+      if (options?.popped) return openPopoutUnlocked(wKey, targetTab);
+      if (!targetTab) return false;
+      return openSplitPanelUnlocked(wKey, targetTab, sidebarSide());
+    });
+  }
+
+  async function closePanelUnlocked(windowId?: string, mountId?: number): Promise<boolean> {
+    const wKey = resolveWindowKey(windowId);
+    const toRemove = new Map<number, WindowPanel>();
+    const byWindow = windowPanels.get(wKey);
+    if (byWindow) toRemove.set(byWindow.mountId, byWindow);
     if (typeof mountId === "number") {
       const byMount = liveMounts.get(mountId);
       if (byMount) toRemove.set(byMount.mountId, byMount);
     }
-    for (const entry of liveMounts.values()) {
-      toRemove.set(entry.mountId, entry);
+    if (toRemove.size === 0) {
+      // Fallback: if closing from static ardia://plugin/boosts/panel tab.
+      const direct = host.activeTab();
+      if (direct && isBoostsPageUrl(direct.url) && host.closeTab) {
+        try {
+          await host.closeTab(direct.id);
+        } catch {
+          return false;
+        }
+      }
+      return true;
     }
-    dockMount = null;
-    watchedBoosts.delete("dock");
-    void syncSubWatches();
-    if (toRemove.size === 0) return true;
     let ok = true;
     for (const entry of toRemove.values()) {
-      const removed = await unregisterDockEntry(entry);
+      const removed = await disposePanelEntry(entry);
       if (!removed) ok = false;
     }
     return ok;
   }
 
-  function closePanel(_windowId?: string, mountId?: number): Promise<boolean> {
-    return enqueuePanelOp(() => closeDockUnlocked(mountId));
+  function closePanel(windowId?: string, mountId?: number): Promise<boolean> {
+    return enqueuePanelOp(() => closePanelUnlocked(windowId, mountId));
   }
 
-  function togglePanel(_windowId?: string): Promise<boolean> {
+  function togglePanel(windowId?: string): Promise<boolean> {
     return enqueuePanelOp(async () => {
-      if (dockMount) {
-        await closeDockUnlocked();
+      const wKey = resolveWindowKey(windowId);
+      const existing = windowPanels.get(wKey);
+      const tabs = host.listTabs();
+      const alive = existing && (!existing.panelTabId || tabs.some((t) => t.id === existing.panelTabId));
+      if (existing && alive) {
+        if (existing.popped) {
+          const targetTab = resolveTargetTab(wKey);
+          if (targetTab) {
+            await openSplitPanelUnlocked(wKey, targetTab, sidebarSide());
+          } else {
+            await disposePanelEntry(existing);
+          }
+          return false;
+        }
+        // If Boosts is parked in a split with a *different* tab in this window,
+        // move Boosts next to the currently active tab instead of silently closing
+        // the off-screen split!
+        const direct = host.activeTab();
+        const activeInWindow =
+          direct && (wKey === DEFAULT_WINDOW || direct.windowId === wKey)
+            ? direct
+            : resolveTargetTab(wKey);
+        if (
+          activeInWindow &&
+          isWebUrl(activeInWindow.url) &&
+          activeInWindow.id !== existing.targetTabId &&
+          activeInWindow.id !== existing.panelTabId
+        ) {
+          return openSplitPanelUnlocked(wKey, activeInWindow, sidebarSide());
+        }
+        await disposePanelEntry(existing);
         return false;
       }
-      const existingPop = findPopoutTabs();
-      if (existingPop.length > 0 && host.closeTab) {
-        for (const tab of existingPop) {
-          try {
-            await host.closeTab(tab.id);
-          } catch {
-            // Tab may already be closed.
-          }
-        }
-        watchedBoosts.delete("popout");
-        void syncSubWatches();
-        await mountDockUnlocked(sidebarSide());
-        return false;
+      if (existing && !alive) {
+        await disposePanelEntry(existing);
       }
-      return mountDockUnlocked(sidebarSide());
+      const targetTab = resolveTargetTab(windowId);
+      if (!targetTab) return false;
+      const targetKey = windowId && windowId.trim() ? windowId : windowKeyOf(targetTab);
+      return openSplitPanelUnlocked(targetKey, targetTab, sidebarSide());
     });
   }
 
-  function isPopped(_windowId?: string): boolean {
-    return findPopoutTabs().length > 0;
+  function isPopped(windowId?: string): boolean {
+    if (windowId) return windowPanels.get(windowId)?.popped === true;
+    const activeKey = resolveWindowKey();
+    if (windowPanels.has(activeKey)) return windowPanels.get(activeKey)?.popped === true;
+    for (const entry of windowPanels.values()) {
+      if (entry.popped) return true;
+    }
+    return false;
   }
 
-  function isPanelOpen(_windowId?: string): boolean {
-    return dockMount !== null || findPopoutTabs().length > 0;
+  function isPanelOpen(windowId?: string): boolean {
+    if (windowId) return windowPanels.has(windowId);
+    const activeKey = resolveWindowKey();
+    if (windowPanels.has(activeKey)) return true;
+    return windowPanels.size > 0;
   }
 
-  function popOut(_windowId?: string): Promise<boolean> {
+  function popOut(windowId?: string): Promise<boolean> {
     return enqueuePanelOp(async () => {
-      rememberWebTab(resolveTargetTab());
-      await closeDockUnlocked();
-      const existing = findPopoutTabs();
-      if (existing.length > 0) {
-        if (host.focusTab) {
-          try {
-            await host.focusTab(existing[0].id);
-          } catch {
-            // Best-effort focus.
-          }
-        }
-        return true;
-      }
-      if (!host.openWindow) return false;
-      try {
-        await host.openWindow(POPOUT_URL);
-        return true;
-      } catch {
-        return false;
-      }
+      const targetTab = resolveTargetTab(windowId);
+      const wKey = windowId && windowId.trim() ? windowId : windowKeyOf(targetTab);
+      return openPopoutUnlocked(wKey, targetTab);
     });
   }
 
-  function closePopped(_windowId?: string, _mountId?: number): Promise<boolean> {
+  function closePopped(windowId?: string, mountId?: number): Promise<boolean> {
+    return closePanel(windowId, mountId);
+  }
+
+  function dockBack(windowId?: string): Promise<boolean> {
     return enqueuePanelOp(async () => {
-      watchedBoosts.delete("popout");
-      void syncSubWatches();
-      const popTabs = findPopoutTabs();
-      if (popTabs.length === 0 || !host.closeTab) return true;
-      let ok = true;
-      for (const tab of popTabs) {
-        try {
-          await host.closeTab(tab.id);
-        } catch {
-          ok = false;
-        }
-      }
-      return ok;
+      const targetTab = resolveTargetTab(windowId);
+      if (!targetTab) return false;
+      const wKey = windowId && windowId.trim() ? windowId : windowKeyOf(targetTab);
+      return openSplitPanelUnlocked(wKey, targetTab, sidebarSide());
     });
   }
 
-  function dockBack(_windowId?: string): Promise<boolean> {
-    return enqueuePanelOp(async () => {
-      const popTabs = findPopoutTabs();
-      const ok = await mountDockUnlocked(sidebarSide());
-      if (host.closeTab) {
-        for (const tab of popTabs) {
-          try {
-            await host.closeTab(tab.id);
-          } catch {
-            // Ignore close errors.
-          }
-        }
-      }
-      watchedBoosts.delete("popout");
-      void syncSubWatches();
-      return ok;
-    });
-  }
-
-  function syncWindowPanels(): Promise<void> {
+  function syncWindowPanels(options?: { checkClosed?: boolean }): Promise<void> {
     const direct = host.activeTab();
     if (direct && isWebUrl(direct.url)) rememberWebTab(direct);
-    if (!dockMount && findPopoutTabs().length === 0 && watchedBoosts.size > 0) {
-      watchedBoosts.clear();
-      void syncSubWatches();
+    if (windowPanels.size === 0 && liveMounts.size === 0) return Promise.resolve();
+    const checkClosed = options?.checkClosed ?? false;
+    let missingTabId = false;
+    for (const entry of windowPanels.values()) {
+      if (!entry.panelTabId) {
+        missingTabId = true;
+        break;
+      }
     }
-    return Promise.resolve();
+    if (!checkClosed && !missingTabId && liveMounts.size === windowPanels.size) {
+      return Promise.resolve();
+    }
+    const tabs = host.listTabs();
+    let needsCleanup = false;
+    for (const entry of windowPanels.values()) {
+      if (!entry.panelTabId) {
+        const found = tabs.find((t) => t.url.toLowerCase() === entry.pageUrl.toLowerCase());
+        if (found) entry.panelTabId = found.id;
+      } else if (!tabs.some((t) => t.id === entry.panelTabId)) {
+        needsCleanup = true;
+      }
+    }
+    if (!needsCleanup && liveMounts.size === windowPanels.size) return Promise.resolve();
+    return enqueuePanelOp(async () => {
+      const freshTabs = host.listTabs();
+      for (const entry of [...windowPanels.values()]) {
+        if (entry.panelTabId && !freshTabs.some((t) => t.id === entry.panelTabId)) {
+          await disposePanelEntry(entry);
+        }
+      }
+      const activeIds = new Set([...windowPanels.values()].map((e) => e.mountId));
+      for (const entry of [...liveMounts.values()]) {
+        if (!activeIds.has(entry.mountId)) {
+          await disposePanelEntry(entry);
+        }
+      }
+    });
   }
   let reloadTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingWatchBoostId: string | null = null;
@@ -1057,12 +1330,17 @@ export function createEngine(host: Host) {
     return settings.sidebarSide === "left" ? "left" : "right";
   }
 
-  async function setSidebarSide(side: "left" | "right"): Promise<void> {
+  async function setSidebarSide(side: "left" | "right", windowId?: string): Promise<void> {
     const clean = side === "left" ? "left" : "right";
     settings = { ...settings, sidebarSide: clean };
     await host.storageSet(SETTINGS_KEY, settings);
-    if (dockMount && dockMount.edge !== clean) {
-      await enqueuePanelOp(() => mountDockUnlocked(clean));
+    const wKey = windowId && windowId.trim() ? windowId : resolveWindowKey();
+    const existing = windowPanels.get(wKey);
+    if (existing && !existing.popped && existing.side !== clean) {
+      const targetTab = host.listTabs().find((t) => t.id === existing.targetTabId) ?? resolveTargetTab(wKey);
+      if (targetTab) {
+        await enqueuePanelOp(() => openSplitPanelUnlocked(wKey, targetTab, clean));
+      }
     }
   }
 
@@ -1423,7 +1701,7 @@ export function createEngine(host: Host) {
     togglePanel,
     syncWindowPanels,
     resolveTargetTab,
-    openWindowIds: () => (dockMount ? ["dock"] : []),
+    openWindowIds: () => [...windowPanels.keys()],
     popOut,
     dockBack,
     closePopped,
