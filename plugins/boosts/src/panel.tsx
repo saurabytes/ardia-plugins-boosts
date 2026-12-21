@@ -643,7 +643,7 @@ export default function BoostsPanel(
         startedAt: Date.now(),
       };
       lastMoveCommitRef.current = 0;
-      if (immediate) setDragging(true);
+      setDragging(true);
     };
   const dragMove = (payload: { x: number; y: number; buttons?: number }) => {
     const drag = dragRef.current;
@@ -657,7 +657,6 @@ export default function BoostsPanel(
     if (!drag.active) {
       if (Math.abs(dx) < 3 && Math.abs(dy) < 3) return;
       drag.active = true;
-      setDragging(true);
     }
     let next = geomRef.current;
     if (drag.mode === "move") {
@@ -1689,17 +1688,20 @@ export default function BoostsPanel(
     return (
       <div
         class="relative size-full"
-        onKeyDown={(payload) => {
-          if (dragging && payload.key === "escape") dragEnd();
-        }}
+        onKeyDown={
+          dragging
+            ? (payload) => {
+                if (payload.key === "escape") dragEnd();
+              }
+            : undefined
+        }
       >
         <div class="size-full">
           <NativeSlot />
         </div>
         <div
           class={`absolute flex flex-col ${box} rounded-2xl border border-border bg-surface text-foreground shadow-lg overflow-hidden`}
-          onMouseMove={dragMove}
-          onMouseUp={dragEnd}
+          onClick={() => {}}
         >
           {header}
           {body}
@@ -1758,11 +1760,13 @@ export default function BoostsPanel(
     return (
       <div
         class="relative flex flex-row size-full"
-        onMouseMove={resizeMove}
-        onMouseUp={resizeEnd}
-        onKeyDown={(payload) => {
-          if (resizing && payload.key === "escape") resizeEnd();
-        }}
+        onKeyDown={
+          resizing
+            ? (payload) => {
+                if (payload.key === "escape") resizeEnd();
+              }
+            : undefined
+        }
       >
         {sidebarSide === "left" ? sidebar : null}
         {sidebarSide === "left" ? splitter : null}
