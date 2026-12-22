@@ -1,6 +1,6 @@
 // Boosts core logic: types, match patterns, CSS generation, validation.
 // Pure functions only — no Ardia host imports — so this file is unit-testable
-// with `node --test` and shared by the plugin runtime and the dock panel.
+// with `node --test` and shared by the plugin runtime and the panel.
 
 export type RunAt = "document_start" | "document_end" | "document_idle";
 export type World = "ISOLATED" | "MAIN";
@@ -361,6 +361,25 @@ function validHex(value: unknown): value is string {
 
 // ---------- CSS / JS generation ----------
 
+// Some sites (Tailwind's "important" build is one) mark their own rules
+// !important inside a cascade layer, which beats !important outside any layer.
+// Between layers the one declared first wins, so zaps go in their own layer and
+// this script declares it ahead of the page's stylesheets. The empty style
+// stays when Ardia swaps the boost's own style, which keeps the order.
+export const ZAP_LAYER = "ardia-boosts-zap";
+export const ZAP_LAYER_CODE = `(() => {
+  var root = document.documentElement;
+  if (!root || document.querySelector("style[data-boosts-layer]")) return;
+  var style = document.createElement("style");
+  style.setAttribute("data-boosts-layer", "");
+  style.textContent = "@layer ${ZAP_LAYER};";
+  root.insertBefore(style, root.firstChild);
+})();`;
+
+export function zapSelector(zap: Zap): string {
+  return zap.useRelated && zap.relatedSelector ? zap.relatedSelector : zap.selector;
+}
+
 export function generateCss(boost: Boost): string {
   const parts: string[] = [];
 
@@ -438,9 +457,9 @@ export function generateCss(boost: Boost): string {
   }
 
   for (const zap of boost.zaps) {
-    const selector = zap.useRelated && zap.relatedSelector ? zap.relatedSelector : zap.selector;
+    const selector = zapSelector(zap);
     if (validSelector(selector)) {
-      parts.push(`${selector} {\n  display: none !important;\n}`);
+      parts.push(`@layer ${ZAP_LAYER} {\n${selector} {\n  display: none !important;\n}\n}`);
     }
   }
 
@@ -729,7 +748,3 @@ export function exampleBoosts(now: number): Boost[] {
   });
   return [wikipedia, youtube];
 }
-
-// ---------- Arc import ----------
-
-

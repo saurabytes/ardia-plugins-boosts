@@ -5,7 +5,8 @@ import { createEngine, type Host, type ScriptRegistration, type SplitLike, type 
 function fakeHost() {
   const files = new Map<string, string>();
   const dirs = new Set<string>(["/cfg", "/home"]);
-  const storage = new Map<string, unknown>();
+  // Most panel tests cover the split style; the dock tests clear this.
+  const storage = new Map<string, unknown>([["boosts.settings.v1", { panel: "split" }]]);
   const styles = new Map<string, StyleRegistration>();
   const scripts = new Map<string, ScriptRegistration>();
   const siteThemes = new Map<string, unknown>();
@@ -13,9 +14,9 @@ function fakeHost() {
   const broadcasts: { topic: string; payload: unknown }[] = [];
   const watched = new Map<number, { path: string; onChange: (path: string) => void }>();
   const styleUpdates: { id: string; css: string }[] = [];
-  const docks = new Map<number, { id: string; title: string; edge: string; view: string; export?: string; props?: unknown }>();
   const slots = new Map<number, { slot: string; key?: string; mode?: string; view: string; export?: string; props?: unknown }>();
   const splits = new Map<string, SplitLike & { sizes?: number[] }>();
+  const docks = new Map<number, { id: string; edge: string; props?: unknown }>();
   const openedWindows: string[] = [];
   const focusedTabs: string[] = [];
   const closedTabs: string[] = [];
@@ -202,10 +203,12 @@ function fakeHost() {
       return nextHandle++;
     },
     registerDock: async (options) => {
+      // Like Ardia: one panel per id, the newest registration wins.
+      for (const [handle, dock] of docks) if (dock.id === options.id) docks.delete(handle);
       docks.set(nextHandle, options);
       return nextHandle++;
     },
-    unregisterMount: async (handle) => docks.delete(handle) || slots.delete(handle),
+    unregisterMount: async (handle) => slots.delete(handle) || docks.delete(handle),
   };
 
   return {
@@ -218,8 +221,8 @@ function fakeHost() {
     siteThemes,
     reloads,
     broadcasts,
-    docks,
     slots,
+    docks,
     splits,
     openedWindows,
     focusedTabs,
@@ -329,6 +332,7 @@ test("startPick registers the picker and reloads the active tab", async () => {
   assert.equal(started.tabId, "tab-1");
   assert.ok(fake.scripts.has("boosts-picker"));
   assert.deepEqual(fake.reloads, ["tab-1"]);
+  engine.pickerReady();
   assert.equal(fake.broadcasts[0].topic, "boosts:pick-start");
   engine.stopPick();
   assert.equal(fake.scripts.has("boosts-picker"), false);
@@ -352,13 +356,10 @@ test("panel stays closed on init and toggles open and closed on demand", async (
   const engine = createEngine(fake.host);
   await engine.init();
   assert.equal(engine.panelOpen(), false);
-  assert.equal(fake.docks.size, 0);
   assert.equal(fake.slots.size, 0);
-  assert.equal(engine.panelOpens(), 0);
 
   assert.equal(await engine.togglePanel(), true);
   assert.equal(engine.panelOpen(), true);
-  assert.equal(fake.docks.size, 0);
   assert.equal(fake.slots.size, 1);
   assert.equal(fake.splits.size, 1);
   assert.equal([...fake.slots.values()][0].slot, "page.root");
@@ -378,11 +379,8 @@ test("panel stays closed on init and toggles open and closed on demand", async (
   assert.equal(await engine.closePanel(), true);
   assert.equal(await engine.openPanel(), true);
   assert.equal(await engine.openPanel(), true);
-  assert.equal(fake.docks.size, 0);
   assert.equal(fake.slots.size, 1);
   assert.equal(fake.splits.size, 1);
-  // Opens counter only moves on closed -> open transitions.
-  assert.equal(engine.panelOpens(), 3);
 });
 
 test("reloadBoost re-reads files from disk and refreshes matching tabs", async () => {
@@ -426,18 +424,16 @@ test("startPick arms the pending pick for both entry paths", async () => {
   assert.equal(fake.scripts.has("boosts-picker"), false);
 });
 
-test("per-window split pane never uses registerDock or content.root wrap, and popOut opens a standalone window", async () => {
+test("panel docks as a split pane, switches sides, pops out to its own window, and docks back", async () => {
   const fake = fakeHost();
   const engine = createEngine(fake.host);
   await engine.init();
-  assert.equal(fake.docks.size, 0);
   assert.equal(fake.slots.size, 0);
   assert.equal(fake.splits.size, 0);
   assert.equal(engine.isPopped(), false);
 
-  // Open panel creates a per-window page.root split pane on the right side (never dock / content.root).
+  // Open panel creates a per-window page.root split pane on the right side.
   assert.equal(await engine.openPanel(), true);
-  assert.equal(fake.docks.size, 0);
   assert.equal(fake.slots.size, 1);
   assert.equal(fake.splits.size, 1);
   assert.equal([...fake.slots.values()][0].slot, "page.root");
@@ -484,8 +480,7 @@ test("per-window split pane never uses registerDock or content.root wrap, and po
 
   // Pop out and close explicitly: leaves zero slots and zero splits.
   assert.equal(await engine.popOut("win-1"), true);
-  assert.equal(await engine.closePopped("win-1"), true);
-  assert.equal(fake.docks.size, 0);
+  assert.equal(await engine.closePanel("win-1"), true);
   assert.equal(fake.slots.size, 0);
   assert.equal(fake.splits.size, 0);
   assert.equal(engine.panelOpen(), false);
@@ -505,10 +500,9 @@ test("concurrent popOut and closePanel never leak an orphaned mount", async () =
 
   const p1 = engine.popOut("win-1");
   const p2 = engine.syncWindowPanels();
-  const p3 = engine.closePopped("win-1");
+  const p3 = engine.closePanel("win-1");
   await Promise.all([p1, p2, p3]);
 
-  assert.equal(fake.docks.size, 0);
   assert.equal(fake.slots.size, 0);
   assert.equal(fake.splits.size, 0);
   assert.equal(engine.panelOpen("win-1"), false);
@@ -530,7 +524,6 @@ test("split panels are strictly per-window, allow simultaneous windows, and move
 
   // Never auto-opens on init.
   assert.deepEqual(engine.openWindowIds(), []);
-  assert.equal(fake.docks.size, 0);
   assert.equal(fake.slots.size, 0);
 
   // Open Boosts in win-1 only — win-2 stays completely untouched.
@@ -700,23 +693,15 @@ test("watch mode is off by default, filters irrelevant files, and toggles cleanl
   assert.ok(paths().includes(`/cfg/boosts/${boost.id}`));
 });
 
-test("sidebar width and side persist and clamp cleanly", async () => {
+test("sidebar side persists across restarts", async () => {
   const fake = fakeHost();
   const engine = createEngine(fake.host);
   await engine.init();
-  assert.equal(engine.sidebarWidth(), 340);
   assert.equal(engine.sidebarSide(), "right");
-
-  await engine.setSidebarWidth(480);
-  await engine.setSidebarSide("left");
-  assert.equal(engine.sidebarWidth(), 480);
-  assert.equal(engine.sidebarSide(), "left");
-
-  // Clamps out-of-range widths.
-  await engine.setSidebarWidth(9999);
-  assert.equal(engine.sidebarWidth(), 640);
-  await engine.setSidebarWidth(100);
-  assert.equal(engine.sidebarWidth(), 280);
+  assert.equal(await engine.setSidebarSide("left"), true);
+  const restarted = createEngine(fake.host);
+  await restarted.init();
+  assert.equal(restarted.sidebarSide(), "left");
 });
 
 test("isMountLive tracks live per-window panel mounts accurately", async () => {
@@ -927,7 +912,6 @@ test("multi-space windows prefer host.activeTab() over another space's active ta
   await engine.init();
   assert.equal(engine.resolveTargetTab("win-1")?.id, "tab-1");
   assert.equal(await engine.openPanel(), true);
-  assert.equal(fake.docks.size, 0);
   assert.equal(fake.splits.size, 1);
   assert.ok([...fake.splits.values()][0].tabs.includes("tab-1"));
 
@@ -975,4 +959,691 @@ test("onBoostsChanged fires only on real changes and syncWindowPanels uses O(1) 
   };
   await engine.syncWindowPanels();
   assert.equal(listTabsCalls, 0);
+});
+
+const boostsTabs = (fake: ReturnType<typeof fakeHost>) => fake.tabs.filter((tab) => tab.url.startsWith("ardia://plugin/"));
+const zapFor = (selector: string) => ({ selector, relatedSelector: null, useRelated: false, relatedCount: 0, label: selector });
+
+test("a panel's mount is live before its tab or window can render", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const liveAtOpen: boolean[] = [];
+  const lastMount = () => ([...fake.slots.values()].at(-1)?.props as { mountId: number }).mountId;
+  const { newTab, openWindow } = fake.host;
+  fake.host.newTab = async (options) => {
+    liveAtOpen.push(engine.isMountLive(lastMount()));
+    return newTab!(options);
+  };
+  fake.host.openWindow = async (url) => {
+    liveAtOpen.push(engine.isMountLive(lastMount()));
+    return openWindow!(url);
+  };
+  await engine.openPanel("win-1");
+  await engine.popOut("win-1");
+  assert.deepEqual(liveAtOpen, [true, true]);
+});
+
+test("a panel that fails to open leaves no mount, tab, or slot and reports why", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  fake.host.createSplit = async () => {
+    throw new Error("split refused");
+  };
+  assert.equal(await engine.openPanel("win-1"), false);
+  assert.match(engine.lastPanelError(), /split refused/);
+  assert.equal(engine.isMountLive(1), false);
+  assert.equal(fake.slots.size, 0);
+  assert.equal(boostsTabs(fake).length, 0);
+});
+
+test("openPanel leaves a pop-out alone; dockBack docks it", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  await engine.popOut("win-1");
+  fake.setActiveTabIndex(0);
+  assert.equal(await engine.openPanel("win-1"), true);
+  assert.equal(engine.isPopped("win-1"), true);
+  assert.equal(fake.splits.size, 0);
+  assert.equal(await engine.dockBack("win-1"), true);
+  assert.equal(engine.isPopped("win-1"), false);
+});
+
+test("a failed pop out keeps the docked panel, and a failed dock keeps the pop-out", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  await engine.openPanel("win-1");
+  const { openWindow, createSplit } = fake.host;
+  fake.host.openWindow = async () => {
+    throw new Error("no window");
+  };
+  assert.equal(await engine.popOut("win-1"), false);
+  assert.equal(engine.panelOpen("win-1"), true);
+  assert.equal(engine.isPopped("win-1"), false);
+  assert.equal(fake.slots.size, 1);
+
+  fake.host.openWindow = openWindow;
+  await engine.popOut("win-1");
+  fake.host.createSplit = async () => {
+    throw new Error("no split");
+  };
+  assert.equal(await engine.dockBack("win-1"), false);
+  assert.equal(engine.isPopped("win-1"), true);
+  assert.equal(fake.slots.size, 1);
+  fake.host.createSplit = createSplit;
+});
+
+test("a pop-out missing from the tab list survives other tabs closing, until its window goes", async () => {
+  const fake = fakeHost();
+  const windows = new Set<string>();
+  fake.host.openWindow = async () => {
+    windows.add("little-1");
+    return { windowId: "little-1", tabId: "little-tab", little: true };
+  };
+  fake.host.closeWindow = async (id) => {
+    windows.delete(id);
+  };
+  fake.host.windowExists = async (id) => windows.has(id);
+  const engine = createEngine(fake.host);
+  await engine.init();
+  await engine.popOut("win-1");
+  await engine.syncWindowPanels({ checkClosed: true });
+  assert.equal(engine.isPopped("win-1"), true);
+
+  windows.clear();
+  await engine.syncWindowPanels({ checkClosed: true });
+  assert.equal(engine.panelOpen("win-1"), false);
+  assert.equal(fake.slots.size, 0);
+});
+
+test("panel tabs restored from an earlier run are closed, and new ones never collide with them", async () => {
+  const fake = fakeHost();
+  const before = createEngine(fake.host);
+  await before.init();
+  await before.openPanel("win-1");
+  const oldUrl = boostsTabs(fake)[0].url;
+
+  fake.slots.clear();
+  const after = createEngine(fake.host);
+  await after.init();
+  assert.equal(boostsTabs(fake).length, 0);
+  await after.openPanel("win-1");
+  assert.equal(boostsTabs(fake).length, 1);
+  assert.notEqual(boostsTabs(fake)[0].url, oldUrl);
+
+  // A tab restored late is swept too, without touching the live panel.
+  fake.tabs.push({ id: "late", windowId: "win-1", url: oldUrl, title: "Boosts", active: false });
+  await after.closeStaleTabs();
+  assert.equal(boostsTabs(fake).length, 1);
+  assert.equal(after.panelOpen("win-1"), true);
+});
+
+test("a window without a website never borrows another window's tab", async () => {
+  const fake = fakeHost();
+  fake.tabs.push({ id: "blank", windowId: "win-2", url: "ardia://newtab", title: "New Tab", active: true });
+  fake.setActiveTabIndex(2);
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const boost = await engine.newBoostForUrl("https://www.wikipedia.org/");
+  assert.equal(engine.resolveTargetTab("win-2")?.id, "blank");
+  await assert.rejects(() => engine.startPick(boost.id, "zap", "win-2"), /Open the website/);
+  assert.deepEqual(fake.reloads, []);
+});
+
+test("startPick refuses a boost that does not run on the current site", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const boost = await engine.newBoostForUrl("https://github.com/");
+  await assert.rejects(() => engine.startPick(boost.id, "zap", "win-1"), /does not run on www\.wikipedia\.org/);
+  assert.equal(engine.pendingPick(), null);
+  assert.deepEqual(fake.reloads, []);
+});
+
+test("edit keeps changes made to the files outside the panel", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const { id } = await engine.newBoostForUrl("https://example.com/");
+  const json = `/cfg/boosts/${id}/boost.json`;
+  const css = `/cfg/boosts/${id}/styles.css`;
+  fake.files.set(css, "h1 { color: red; }");
+  fake.files.set(json, JSON.stringify({ ...JSON.parse(fake.files.get(json)!), hue: 90 }));
+
+  await engine.edit(id, { tint: "#f7f1e3" });
+  await engine.edit(id, (current) => ({ css: `${current.css}\np { color: blue; }` }));
+  const saved = JSON.parse(fake.files.get(json)!);
+  assert.equal(saved.hue, 90);
+  assert.equal(saved.tint, "#f7f1e3");
+  assert.match(fake.files.get(css)!, /color: red[^]*color: blue/);
+});
+
+test("edit refuses to overwrite a boost.json it cannot read", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const { id } = await engine.newBoostForUrl("https://example.com/");
+  fake.files.set(`/cfg/boosts/${id}/boost.json`, "{ half-finished");
+  await assert.rejects(() => engine.edit(id, { hue: 15 }), /not valid JSON/);
+  await assert.rejects(() => engine.syncBoost(id), /not valid JSON/);
+  assert.equal(fake.files.get(`/cfg/boosts/${id}/boost.json`), "{ half-finished");
+});
+
+test("overlapping zaps and edits are all kept", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const { id } = await engine.newBoostForUrl("https://example.com/");
+  await Promise.all([
+    engine.addZap(id, zapFor(".a")),
+    engine.addZap(id, zapFor(".b")),
+    engine.edit(id, (current) => ({ hue: current.hue + 15 })),
+    engine.edit(id, (current) => ({ hue: current.hue + 15 })),
+  ]);
+  assert.deepEqual(engine.get(id)?.zaps.map((zap) => zap.selector), [".a", ".b"]);
+  assert.equal(engine.get(id)?.hue, 30);
+});
+
+test("joining an existing split keeps its proportions and restores it on failure", async () => {
+  const fake = fakeHost();
+  const { createSplit, listSplits } = fake.host;
+  fake.host.listSplits = async (windowId) =>
+    (await listSplits!(windowId)).map((split) => ({ ...split, orientation: "horizontal", sizes: split.tabs.length === 2 ? [0.75, 0.25] : [] }));
+  await createSplit!(["tab-1", "tab-2"]);
+  const engine = createEngine(fake.host);
+  await engine.init();
+  await engine.openPanel("win-1");
+  assert.deepEqual([...fake.splits.values()][0].sizes, [55.5, 18.5, 26]);
+  await engine.closePanel("win-1");
+
+  fake.host.createSplit = async (tabs, orientation) => {
+    if (tabs.length === 3) throw new Error("split refused");
+    return createSplit!(tabs, orientation);
+  };
+  assert.equal(await engine.openPanel("win-1"), false);
+  assert.equal(fake.splits.size, 1);
+  assert.deepEqual([...fake.splits.values()][0].tabs, ["tab-1", "tab-2"]);
+  assert.deepEqual([...fake.splits.values()][0].sizes, [0.75, 0.25]);
+});
+
+test("a stacked split is left as it is and Boosts pops out", async () => {
+  const fake = fakeHost();
+  const { listSplits } = fake.host;
+  await fake.host.createSplit!(["tab-1", "tab-2"], "vertical");
+  fake.host.listSplits = async (windowId) => (await listSplits!(windowId)).map((split) => ({ ...split, orientation: "vertical" }));
+  const engine = createEngine(fake.host);
+  await engine.init();
+  assert.equal(await engine.openPanel("win-1"), true);
+  assert.equal(engine.isPopped("win-1"), true);
+  assert.deepEqual([...fake.splits.values()][0].tabs, ["tab-1", "tab-2"]);
+});
+
+test("a panel Ardia refuses to close stays tracked and can be closed later", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  await engine.openPanel("win-1");
+  const { closeTab } = fake.host;
+  fake.host.closeTab = async () => {
+    throw new Error("busy");
+  };
+  assert.equal(await engine.closePanel("win-1"), false);
+  assert.match(engine.lastPanelError(), /busy/);
+  assert.equal(engine.panelOpen("win-1"), true);
+  fake.host.closeTab = closeTab;
+  assert.equal(await engine.closePanel("win-1"), true);
+  assert.equal(fake.slots.size, 0);
+});
+
+test("when the old panel will not close, the replacement is undone and the error is reported", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  await engine.popOut("win-1");
+  const popoutMount = ([...fake.slots.values()][0].props as { mountId: number }).mountId;
+  fake.host.windowExists = async () => true;
+  const { closeWindow } = fake.host;
+  fake.host.closeWindow = async () => {
+    throw new Error("busy");
+  };
+  assert.equal(await engine.dockBack("win-1"), false);
+  assert.match(engine.lastPanelError(), /busy/);
+  assert.equal(engine.isPopped("win-1"), true);
+  assert.equal(engine.isMountLive(popoutMount), true);
+  assert.equal(fake.slots.size, 1);
+  assert.equal(fake.splits.size, 0);
+  fake.host.closeWindow = closeWindow;
+  assert.equal(await engine.closePanel("win-1"), true);
+  assert.equal(fake.slots.size, 0);
+});
+
+test("with several active tabs in a window, the most recent one wins", async () => {
+  const fake = fakeHost();
+  fake.tabs[0].lastActiveAt = 100;
+  Object.assign(fake.tabs[1], { active: true, lastActiveAt: 900 });
+  fake.tabs.push({ id: "other", windowId: "win-2", url: "https://github.com/", title: "", active: true });
+  fake.setActiveTabIndex(2);
+  const engine = createEngine(fake.host);
+  await engine.init();
+  assert.equal(engine.resolveTargetTab("win-1")?.id, "tab-2");
+});
+
+test("copying styles onto an existing rule adds what is missing and keeps the user's values", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const { id } = await engine.newBoostForUrl("https://example.com/");
+  const rule = { selector: ".x", candidates: [".x"], label: ".x", declarations: ["color: red !important;"] };
+  await engine.addRule(id, rule);
+  const { boost, index } = await engine.addRule(id, { ...rule, declarations: ["color: blue;", "margin-top: 4px;"] });
+  assert.equal(index, 0);
+  assert.equal(boost.rules.length, 1);
+  assert.deepEqual(boost.rules[0].declarations, ["margin-top: 4px;", "color: red !important;"]);
+});
+
+test("the boost limit warning appears only when a folder was really skipped", async () => {
+  const fake = fakeHost();
+  const add = (n: number) =>
+    fake.files.set(`/cfg/boosts/b${String(n).padStart(2, "0")}/boost.json`, JSON.stringify({ name: `B${n}`, matches: ["*://a.com/*"] }));
+  for (let n = 0; n < 24; n += 1) add(n);
+  const engine = createEngine(fake.host);
+  assert.deepEqual((await engine.init()).problems, []);
+  add(24);
+  assert.equal((await engine.refresh()).length, 24);
+  assert.match(engine.problems()[0], /limit reached/);
+});
+
+test("settings from older versions lose their unused panel sizes", async () => {
+  const fake = fakeHost();
+  fake.storage.set("boosts.settings.v1", { sidebarWidth: 400, popGeom: { x: 1 }, sidebarSide: "left", seeded: true });
+  const engine = createEngine(fake.host);
+  await engine.init();
+  assert.deepEqual(engine.settings(), { sidebarSide: "left", seeded: true });
+});
+
+test("a boost folder that disappears is fully removed, and applies again when restored", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const { id } = await engine.newBoostForUrl("https://example.com/");
+  await engine.edit(id, { tint: "#f7f1e3", tintChrome: true });
+  const saved = [...fake.files].filter(([path]) => path.startsWith(`/cfg/boosts/${id}/`));
+  await fake.host.remove(`/cfg/boosts/${id}`);
+  await engine.refresh();
+  assert.equal(engine.get(id), null);
+  assert.equal(fake.styles.size, 0);
+  assert.equal(fake.siteThemes.size, 0);
+  for (const [path, text] of saved) fake.files.set(path, text);
+  await engine.refresh();
+  assert.equal(fake.styles.size, 1);
+  assert.equal(fake.siteThemes.size, 1);
+});
+
+test("chrome tints follow the boosts that remain after a folder is removed or switched", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const accent = () => (fake.siteThemes.get("*.example.com") as { tokens: { accent: string } } | undefined)?.tokens.accent;
+  const a = await engine.newBoostForUrl("https://example.com/");
+  const b = await engine.newBoostForUrl("https://example.com/");
+  await engine.edit(a.id, { tint: "#f7f1e3", tintChrome: true });
+  await engine.edit(b.id, { tint: "#14181d", tintChrome: true });
+  assert.equal(accent(), "#14181d");
+  await fake.host.remove(`/cfg/boosts/${b.id}`);
+  await engine.refresh();
+  assert.equal(accent(), "#f7f1e3");
+
+  await engine.setDir("/other");
+  assert.equal(accent(), undefined);
+  assert.equal(fake.styles.size, 0);
+  await engine.resetDir();
+  assert.equal(accent(), "#f7f1e3");
+  assert.equal(fake.styles.size, 1);
+});
+
+test("the panel opens in the dock by default, and a pop-out returns there", async () => {
+  const fake = fakeHost();
+  // Settings saved by 0.1.25 are dropped, so the default applies.
+  fake.storage.set("boosts.settings.v1", { panelStyle: "split", lastPlace: "window", seeded: true });
+  const engine = createEngine(fake.host);
+  await engine.init();
+  assert.equal(engine.panelStyle(), "dock");
+  assert.deepEqual(engine.settings(), { seeded: true });
+
+  assert.equal(await engine.togglePanel("win-1"), true);
+  assert.equal(fake.docks.size, 1);
+  assert.equal(await engine.openPanel("win-1"), true);
+  assert.equal(await engine.togglePanel("win-1"), false);
+  assert.equal(engine.panelOpen(), false);
+
+  await engine.openPanel("win-1");
+  assert.equal(await engine.popOut(), true);
+  assert.equal(fake.docks.size, 0);
+  assert.equal(engine.isPopped("win-1"), true);
+  assert.equal(await engine.dockBack("win-1"), true);
+  assert.equal(fake.slots.size, 0);
+  assert.equal(fake.docks.size, 1);
+
+  // Closing a pop-out does not make the next one a pop-out.
+  await engine.popOut();
+  assert.equal(await engine.togglePanel("win-1"), false);
+  assert.equal(await engine.togglePanel("win-1"), true);
+  assert.equal(fake.docks.size, 1);
+  assert.equal(fake.splits.size, 0);
+});
+
+test("a panel already sees the new side and style when it first draws", async () => {
+  const fake = fakeHost();
+  fake.storage.clear();
+  const seen: string[] = [];
+  const engine = createEngine(fake.host);
+  const { registerDock, registerSlot } = fake.host;
+  fake.host.registerDock = async (options) => {
+    seen.push(`${options.edge}:${engine.sidebarSide()}:${engine.panelStyle()}`);
+    return registerDock!(options);
+  };
+  fake.host.registerSlot = async (options) => {
+    seen.push(engine.panelStyle());
+    return registerSlot(options);
+  };
+  await engine.init();
+  await engine.openPanel("win-1");
+  await engine.setSidebarSide("left");
+  await engine.setSidebarSide("right");
+  await engine.setPanelStyle("split", "win-1");
+  await engine.setPanelStyle("dock", "win-1");
+  assert.deepEqual(seen, ["right:right:dock", "left:left:dock", "right:right:dock", "split", "right:right:dock"]);
+  assert.equal(fake.docks.size, 1);
+
+  fake.host.registerDock = async () => {
+    throw new Error("no");
+  };
+  assert.equal(await engine.setSidebarSide("left"), false);
+  assert.equal(engine.sidebarSide(), "right");
+});
+
+test("changing the panel style moves the open panel and closes the other splits", async () => {
+  const fake = fakeHost();
+  fake.tabs.push({ id: "tab-3", windowId: "win-2", profile: "default", url: "https://example.org/", title: "Org", favicon: null, active: true });
+  const engine = createEngine(fake.host);
+  await engine.init();
+  await engine.openPanel("win-1");
+  await engine.openPanel("win-2");
+  assert.equal(fake.splits.size, 2);
+  assert.equal(await engine.setPanelStyle("dock", "win-1"), true);
+  assert.equal(fake.splits.size, 0);
+  assert.equal(fake.slots.size, 0);
+  assert.equal(fake.docks.size, 1);
+
+  assert.equal(await engine.setPanelStyle("split", "win-1"), true);
+  assert.equal(fake.docks.size, 0);
+  assert.equal(fake.splits.size, 1);
+});
+
+test("dock style keeps the old panel and style when a move fails", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const { openWindow, registerDock, createSplit, unregisterMount } = fake.host;
+  const fail = async () => {
+    throw new Error("no");
+  };
+
+  await engine.openPanel("win-1");
+  fake.host.registerDock = fail;
+  assert.equal(await engine.setPanelStyle("dock", "win-1"), false);
+  assert.match(engine.lastPanelError(), /dock/i);
+  assert.equal(engine.panelStyle(), "split");
+  assert.equal(fake.splits.size, 1);
+
+  fake.host.registerDock = registerDock;
+  await engine.setPanelStyle("dock", "win-1");
+  fake.host.openWindow = fail;
+  assert.equal(await engine.popOut("win-1"), false);
+  assert.equal(fake.docks.size, 1);
+  fake.host.createSplit = fail;
+  assert.equal(await engine.setPanelStyle("split", "win-1"), false);
+  assert.equal(engine.panelStyle(), "dock");
+  assert.equal(fake.docks.size, 1);
+
+  // A dock Ardia will not remove stays tracked, and its replacement goes.
+  fake.host.openWindow = openWindow;
+  fake.host.createSplit = createSplit;
+  const dockHandle = [...fake.docks.keys()][0];
+  fake.host.unregisterMount = async (handle) => (handle === dockHandle ? fail() : unregisterMount(handle));
+  assert.equal(await engine.popOut("win-1"), false);
+  assert.equal(engine.isPopped("win-1"), false);
+  assert.equal(engine.panelOpen("win-1"), true);
+  assert.equal(fake.slots.size, 0);
+  fake.host.unregisterMount = unregisterMount;
+  assert.equal(await engine.togglePanel("win-1"), false);
+  assert.equal(engine.panelOpen(), false);
+});
+
+test("closing the dock from its own button leaves nothing behind", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  await engine.setPanelStyle("dock");
+  await engine.dockBack();
+  const { mountId } = [...fake.docks.values()][0].props as { mountId: number };
+  engine.setWatchedBoost("some-boost", "dock");
+  assert.equal(await engine.closePanel(undefined, mountId), true);
+  assert.equal(fake.docks.size, 0);
+  assert.equal(engine.isMountLive(mountId), false);
+});
+
+test("undo and redo step through edits, new boosts, and deletes", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  assert.equal(engine.canUndo(), false);
+  assert.equal(await engine.undo(), null);
+
+  const boost = await engine.newBoostForUrl("https://news.example.com/");
+  const id = boost.id;
+  await engine.addZap(id, { selector: ".ad", relatedSelector: null, useRelated: false, relatedCount: 0, label: "ad" });
+  await engine.edit(id, { tint: "#f7f1e3" });
+  await engine.edit(id, { tint: "#f7f1e3" });
+
+  assert.equal((await engine.undo())?.what, "tint");
+  assert.equal(engine.get(id)?.tint, null);
+  assert.equal(engine.get(id)?.zaps.length, 1);
+  assert.equal((await engine.undo())?.what, "zaps");
+  assert.equal(engine.get(id)?.zaps.length, 0);
+  assert.doesNotMatch(fake.styles.get(`boost-${id}-style`)?.css ?? "", /\.ad/);
+  assert.equal((await engine.redo())?.what, "zaps");
+  assert.equal(engine.get(id)?.zaps.length, 1);
+  assert.match(fake.styles.get(`boost-${id}-style`)?.css ?? "", /\.ad/);
+
+  // A new change drops the steps that were undone.
+  await engine.edit(id, { css: "p { color: red; }" });
+  assert.equal(engine.canRedo(), false);
+
+  // Undoing a delete restores edits made outside the panel just before it.
+  fake.files.set(`/cfg/boosts/${id}/styles.css`, "p { color: green; }");
+  await engine.remove(id);
+  assert.equal(engine.get(id), null);
+  const restored = await engine.undo();
+  assert.equal(restored?.exists, true);
+  assert.equal(fake.files.get(`/cfg/boosts/${id}/styles.css`), "p { color: green; }");
+  assert.equal(engine.get(id)?.zaps.length, 1);
+  await engine.redo();
+  assert.equal(engine.get(id), null);
+});
+
+test("undoing a new boost removes it, unless its folder has other files", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const first = await engine.newBoostForUrl("https://a.example/");
+  assert.equal((await engine.undo())?.exists, false);
+  assert.equal(engine.get(first.id), null);
+  assert.equal((await engine.redo())?.exists, true);
+  fake.files.set(`/cfg/boosts/${first.id}/notes.txt`, "mine");
+  await assert.rejects(() => engine.undo(), /changed outside the panel/);
+  assert.equal(fake.files.get(`/cfg/boosts/${first.id}/notes.txt`), "mine");
+});
+
+test("undo leaves outside edits alone and keeps a step it could not try", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const { id } = await engine.newBoostForUrl("https://a.example/");
+  const css = `/cfg/boosts/${id}/styles.css`;
+  await engine.edit(id, { tint: "#f7f1e3" });
+  await engine.edit(id, { css: "a{}" });
+
+  // Same field edited since: refused, and that step is dropped.
+  fake.files.set(css, "mine{}");
+  await assert.rejects(() => engine.undo(), /custom CSS.*changed outside the panel/);
+  assert.equal(fake.files.get(css), "mine{}");
+
+  // Unreadable file: nothing changes and the step stays.
+  const json = `/cfg/boosts/${id}/boost.json`;
+  const good = fake.files.get(json)!;
+  fake.files.set(json, "{bad");
+  await assert.rejects(() => engine.undo(), /not valid JSON/);
+  assert.equal(engine.canUndo(), true);
+  fake.files.set(json, good);
+
+  // A different field: undone, with the outside edit kept.
+  assert.equal((await engine.undo())?.what, "tint");
+  assert.equal(engine.get(id)?.tint, null);
+  assert.equal(fake.files.get(css), "mine{}");
+});
+
+const zapOf = (selector: string) => ({ selector, relatedSelector: null, useRelated: false, relatedCount: 0, label: selector });
+
+test("startPick reloads the tab only after Ardia has loaded the picker", async () => {
+  const fake = fakeHost();
+  let ready: (() => void) | null = null;
+  fake.host.onScriptsReady = (listener) => {
+    ready = listener;
+    return () => {
+      ready = null;
+    };
+  };
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const boost = await engine.newBoostForUrl("https://www.wikipedia.org/wiki/Boost");
+  const starting = engine.startPick(boost.id, "zap");
+  assert.ok(fake.scripts.has("boosts-picker"));
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.deepEqual(fake.reloads, []);
+  ready!();
+  await starting;
+  assert.deepEqual(fake.reloads, ["tab-1"]);
+  assert.equal(ready, null);
+  engine.stopPick();
+});
+
+test("zapping several elements registers nothing until the pick ends", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const boost = await engine.newBoostForUrl("https://www.wikipedia.org/wiki/Boost");
+  await engine.edit(boost.id, { zaps: [zapOf(".old")] });
+  await engine.startPick(boost.id, "zap");
+  engine.pickerReady();
+  const css = () => fake.styles.get(`boost-${boost.id}-style`)?.css ?? "";
+  const before = css();
+  await engine.addZap(boost.id, zapOf(".one"));
+  await engine.addZap(boost.id, zapOf(".two"));
+  assert.equal(css(), before);
+  assert.ok(engine.pendingPick());
+  assert.deepEqual(fake.broadcasts.at(-1), {
+    topic: "boosts:pick-applied",
+    payload: { mode: "zap", boostId: boost.id, selectors: [".old", ".one", ".two"] },
+  });
+  await engine.undo();
+  assert.ok(engine.pendingPick());
+  assert.deepEqual((fake.broadcasts.at(-1)!.payload as { selectors: string[] }).selectors, [".old", ".one"]);
+  engine.endPick();
+  assert.match(css(), /\.old \{/);
+  assert.match(css(), /\.one \{/);
+  assert.doesNotMatch(css(), /\.two \{/);
+});
+
+test("any other change ends the pick and applies at once", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const boost = await engine.newBoostForUrl("https://www.wikipedia.org/wiki/Boost");
+  let done = 0;
+  engine.onPickDone(() => done++);
+  await engine.startPick(boost.id, "zap");
+  await engine.addZap(boost.id, zapOf(".one"));
+  await engine.edit(boost.id, { scale: 120 });
+  assert.equal(engine.pendingPick(), null);
+  assert.equal(done, 1);
+  assert.equal(fake.scripts.has("boosts-picker"), false);
+  const css = fake.styles.get(`boost-${boost.id}-style`)!.css;
+  assert.match(css, /\.one \{/);
+  assert.match(css, /zoom: 1\.2/);
+
+  await engine.startPick(boost.id, "zap");
+  await engine.addZap(boost.id, zapOf(".two"));
+  await engine.remove(boost.id);
+  assert.equal(engine.pendingPick(), null);
+  assert.equal(fake.styles.has(`boost-${boost.id}-style`), false);
+});
+
+test("a picker that never loads is retried once, then reported", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const fake = fakeHost();
+  const notes: string[] = [];
+  fake.host.notify = async (_title, body) => {
+    notes.push(body);
+  };
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const boost = await engine.newBoostForUrl("https://www.wikipedia.org/wiki/Boost");
+  await engine.startPick(boost.id, "zap");
+  t.mock.timers.tick(6000);
+  assert.deepEqual(fake.reloads, ["tab-1", "tab-1"]);
+  assert.deepEqual(notes, []);
+  t.mock.timers.tick(6000);
+  assert.equal(engine.pendingPick(), null);
+  assert.match(notes[0], /did not load on www\.wikipedia\.org/);
+
+  await engine.startPick(boost.id, "zap");
+  engine.pickerReady();
+  t.mock.timers.tick(20000);
+  assert.equal(fake.reloads.length, 3);
+  assert.ok(engine.pendingPick());
+  engine.stopPick();
+});
+
+test("startPick refuses a boost that is off", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const boost = await engine.newBoostForUrl("https://www.wikipedia.org/wiki/Boost");
+  await engine.edit(boost.id, { enabled: false });
+  await assert.rejects(() => engine.startPick(boost.id, "zap"), /is off\. Turn it on/);
+  assert.equal(fake.scripts.has("boosts-picker"), false);
+});
+
+test("zaps go in a layer that is declared first on every zapped site", async () => {
+  const fake = fakeHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const boost = await engine.newBoostForUrl("https://www.wikipedia.org/wiki/Boost");
+  assert.equal(fake.scripts.has("boosts-zap-layer-0"), false);
+  await engine.edit(boost.id, { zaps: [zapOf(".one")] });
+  const script = fake.scripts.get("boosts-zap-layer-0")!;
+  assert.deepEqual(script.matches, boost.matches);
+  assert.equal(script.runAt, "document_start");
+  assert.match(script.code, /@layer ardia-boosts-zap;/);
+  assert.match(fake.styles.get(`boost-${boost.id}-style`)!.css, /@layer ardia-boosts-zap \{\n\.one \{\n  display: none !important;/);
+  await engine.setAllOff(true);
+  assert.equal(fake.scripts.has("boosts-zap-layer-0"), false);
+  await engine.setAllOff(false);
+  assert.ok(fake.scripts.has("boosts-zap-layer-0"));
+  await engine.remove(boost.id);
+  assert.equal(fake.scripts.has("boosts-zap-layer-0"), false);
 });

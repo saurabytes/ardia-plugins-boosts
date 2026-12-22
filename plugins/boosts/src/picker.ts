@@ -1,7 +1,12 @@
 // Element picker injected into pages as a runtime page script (ISOLATED world,
 // so it can use the Ardia plugin bridge). Two modes:
 // - zap: click elements to hide them; stays active until Done/Esc.
+//   Clicked elements are hidden by the page's own copy of the zaps once the
+//   plugin has saved them, because registering a style mid-pick makes Ardia
+//   reload its page-scripts extension, which cuts this script off.
 // - style: click one element; sends selector candidates back for a CSS rule.
+
+import { ZAP_LAYER, ZAP_LAYER_CODE } from "./boosts.ts";
 
 export const PICKER_ID = "boosts-picker";
 export const TOPIC_PICK_START = "boosts:pick-start";
@@ -9,17 +14,26 @@ export const TOPIC_PICK_READY = "boosts:pick-ready";
 export const TOPIC_PICKED = "boosts:picked";
 export const TOPIC_PICK_DONE = "boosts:pick-done";
 export const TOPIC_PICK_APPLIED = "boosts:pick-applied";
+export const TOPIC_PICK_FAILED = "boosts:pick-failed";
+export const TOPIC_PICK_STOP = "boosts:pick-stop";
 
-export const PICKER_CODE = `(() => {
+export const PICKER_CODE = `${ZAP_LAYER_CODE}
+(() => {
   if (window.__ardiaBoostsPicker) { window.__ardiaBoostsPicker.restart(); return; }
   var bridge = globalThis.ardiaPluginBridge;
   var mode = "zap";
   var active = false;
+  var finished = false;
   var box = null;
   var bar = null;
   var barText = null;
   var current = null;
   var zapped = 0;
+  var waiting = null;
+  var waitTimer = null;
+  var aliveTimer = null;
+  var hideStyle = null;
+  var hidden = [];
 
   function esc(value) {
     if (window.CSS && CSS.escape) return CSS.escape(value);
@@ -96,6 +110,60 @@ export const PICKER_CODE = `(() => {
     return text ? base + " \\u2014 " + text : base;
   }
 
+  // A content script loses its extension when Ardia reloads it.
+  function connected() {
+    if (typeof chrome === "undefined" || !chrome.runtime) return typeof chrome === "undefined";
+    try { return Boolean(chrome.runtime.id); } catch (e) { return false; }
+  }
+
+  function hide(selectors) {
+    hidden = selectors;
+    if (!hideStyle) {
+      hideStyle = document.createElement("style");
+      (document.head || document.documentElement).appendChild(hideStyle);
+    }
+    hideStyle.textContent = selectors.map(function (s) { return "@layer ${ZAP_LAYER} {\\n" + s + " {\\n  display: none !important;\\n}\\n}"; }).join("\\n");
+  }
+
+  // After the pick, keep elements hidden until the boost's own style arrives.
+  function handOver() {
+    var left = 40;
+    function check() {
+      if (!hideStyle) return;
+      var styles = document.querySelectorAll("style[data-ardia-plugin-style-id]");
+      var css = "";
+      for (var i = 0; i < styles.length; i++) css += styles[i].textContent;
+      var arrived = hidden.every(function (s) { return css.indexOf(s + " {") !== -1; });
+      left -= 1;
+      if (arrived || left <= 0) { hideStyle.remove(); hideStyle = null; return; }
+      setTimeout(check, 250);
+    }
+    check();
+  }
+
+  function settle() {
+    waiting = null;
+    clearTimeout(waitTimer);
+  }
+
+  function onApplied(payload) {
+    if (!active || mode !== "zap" || !payload || !Array.isArray(payload.selectors)) return;
+    hide(payload.selectors);
+    if (!waiting) return;
+    if (payload.selectors.indexOf(waiting.selector) === -1) return;
+    zapped += 1;
+    setBarText("Hid " + waiting.label + " \\u00b7 click more, or Done \\u00b7 Esc finishes");
+    settle();
+    current = null;
+    if (box) box.style.display = "none";
+  }
+
+  function onFailed(payload) {
+    if (!active || !waiting) return;
+    settle();
+    setBarText((payload && payload.message) || "That element could not be hidden.");
+  }
+
   function setBarText(text) {
     if (barText) barText.textContent = text;
   }
@@ -140,6 +208,8 @@ export const PICKER_CODE = `(() => {
     }
   }
 
+  var BLOCKED = ["pointerdown", "pointerup", "mousedown", "mouseup"];
+
   function block(e) {
     if (!active) return;
     if (bar && bar.contains(e.target)) return;
@@ -153,7 +223,7 @@ export const PICKER_CODE = `(() => {
     e.preventDefault();
     e.stopPropagation();
     e.stopImmediatePropagation();
-    var el = current || e.target;
+    var el = document.elementFromPoint(e.clientX, e.clientY) || current || e.target;
     if (!el || el === box || el === document.body || el === document.documentElement) return;
     var label = labelFor(el);
     if (mode === "copy") {
@@ -172,10 +242,15 @@ export const PICKER_CODE = `(() => {
     var specific = idSelector(el) || pathSelector(el);
     var related = classSelector(el);
     var relatedCount = related ? countMatches(related) : 0;
-    zapped += 1;
-    setBarText("Hid " + label + " \\u00b7 click more, or Done \\u00b7 Esc finishes");
+    settle();
+    waiting = { selector: specific, label: label };
+    waitTimer = setTimeout(function () {
+      onFailed({ message: "That zap was not saved. Press Done, then zap again." });
+    }, 4000);
+    setBarText("Hiding " + label + "\\u2026");
     try {
-      bridge && bridge.send("boosts:picked", {
+      if (!bridge) throw new Error("no bridge");
+      bridge.send("boosts:picked", {
         mode: "zap",
         selector: specific,
         relatedSelector: related && related !== specific ? related : null,
@@ -183,7 +258,9 @@ export const PICKER_CODE = `(() => {
         label: label,
         host: location.host
       });
-    } catch (err) {}
+    } catch (err) {
+      onFailed({ message: "That zap was not saved. Press Done, then zap again." });
+    }
   }
 
   function onKey(e) {
@@ -228,20 +305,27 @@ export const PICKER_CODE = `(() => {
     if (active) return;
     active = true;
     document.addEventListener("mousemove", onMove, true);
-    document.addEventListener("mousedown", block, true);
+    BLOCKED.forEach(function (type) { document.addEventListener(type, block, true); });
     document.addEventListener("click", onClick, true);
     document.addEventListener("keydown", onKey, true);
+    aliveTimer = setInterval(function () { if (!connected()) stop(); }, 500);
   }
 
+  // Every pick reloads its tab, so a page whose pick has ended ignores later
+  // start messages, which are meant for other tabs.
   function stop() {
     active = false;
+    finished = true;
+    settle();
+    clearInterval(aliveTimer);
     document.removeEventListener("mousemove", onMove, true);
-    document.removeEventListener("mousedown", block, true);
+    BLOCKED.forEach(function (type) { document.removeEventListener(type, block, true); });
     document.removeEventListener("click", onClick, true);
     document.removeEventListener("keydown", onKey, true);
     if (box) box.remove();
     if (bar) bar.remove();
     box = null; bar = null; barText = null; current = null;
+    if (hideStyle) handOver();
   }
 
   function finish() {
@@ -251,15 +335,18 @@ export const PICKER_CODE = `(() => {
     try { bridge && bridge.send("boosts:pick-done", { mode: mode, zapped: count, host: location.host }); } catch (err) {}
   }
 
-  window.__ardiaBoostsPicker = { restart: function () { start(mode); }, stop: stop, start: start };
+  window.__ardiaBoostsPicker = { restart: function () { finished = false; start(mode); }, stop: stop, start: start };
   try {
     if (bridge) {
-      bridge.on("boosts:pick-start", function (payload) { start(payload && payload.mode); });
+      bridge.on("boosts:pick-start", function (payload) { if (!finished) start(payload && payload.mode); });
+      bridge.on("boosts:pick-applied", onApplied);
+      bridge.on("boosts:pick-failed", onFailed);
+      bridge.on("boosts:pick-stop", function () { if (active) stop(); });
       bridge.send("boosts:pick-ready", { host: location.host });
     }
   } catch (err) {}
   setTimeout(function () {
-    if (!active) {
+    if (!active && !finished) {
       try { bridge && bridge.send("boosts:pick-ready", { host: location.host }); } catch (err) {}
     }
   }, 800);

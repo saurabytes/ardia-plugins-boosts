@@ -1,8 +1,8 @@
 # Boosts for Ardia
 
-Arc-style Boosts for the [Ardia](https://docs.ardia.dev/docs/plugins) browser: per-site CSS overrides you control from a dock panel — color tinting, invert lightness, hue/brightness/contrast/saturation, fonts, size, text case, element zapping, per-element CSS rules, and custom CSS/JS files.
+Arc-style Boosts for the [Ardia](https://docs.ardia.dev/docs/plugins) browser: per-site CSS overrides you control from a side panel — color tinting, invert lightness, hue/brightness/contrast/saturation, fonts, size, text case, element zapping, per-element CSS rules, and custom CSS/JS files.
 
-Boosts are **plain files**. Each boost is a folder with `boost.json`, `styles.css`, and `script.js`, so you can edit them in any editor, keep the whole boosts folder in git, and manage everything from the plugin panel. Changes to files on disk apply live.
+Boosts are **plain files**. Each boost is a folder with `boost.json`, `styles.css`, and `script.js`, so you can edit them in any editor, keep the whole boosts folder in git, and manage everything from the plugin panel. Turn on **Live watch** to have saved edits apply right away.
 
 ## Install
 
@@ -11,7 +11,7 @@ Requires a manifest-3-capable Ardia build (commands are reliable on 0.2.51-night
 1. Copy this `boosts` folder to `~/.config/ardia/plugins/boosts` (or run `ardia plugins install ./boosts` if you use the Ardia CLI).
 2. In Ardia, open **Settings › Plugins**, find **Boosts**, and turn it on.
 3. Review **What it gets**. Boosts declares page-scripts access because a boost can target any site *you* choose — the plugin only registers styles/scripts for sites you explicitly boost, plus the element picker while you are zapping or styling. It also declares filesystem access (to read/write your boost files), tabs/browser (to find and reload the active tab), clipboard (paste/copy CSS), and the `open` program (to open files and folders in your editor/Finder). Everything stays local; the plugin makes no network requests.
-4. Open the **Boosts** dock (right edge), or use the command bar: “Boosts: New Boost for This Site”.
+4. Press `⇧⌘B` to open the panel beside the page, or use the command bar: “Boosts: New Boost for This Site”.
 
 Two example boosts (Wikipedia reading, YouTube focus) are seeded **disabled** on first run so you can see the file format without anything changing.
 
@@ -20,18 +20,23 @@ Two example boosts (Wikipedia reading, YouTube focus) are seeded **disabled** on
 - **Boost this site** creates a boost for the active tab's domain (including subdomains). Multiple boosts can apply to one site; toggle each independently. `⌘⌥B` toggles the site's primary boost. A paintbrush-style entry also appears in the page menu (**Plugin actions…**).
 - **Color**: pick a tint swatch or enter a hex color. Auto text keeps body text readable on the tint; “Tint Ardia chrome” also recolors Ardia's own UI for that site. **Invert lightness** is a dark-mode toggle. Hue rotate, brightness, contrast, and saturation sliders mirror Arc's advanced color controls (photos/videos are counter-filtered for invert/hue). **Shuffle** randomizes tint + font, like Arc's dice. **Reset colors** restores the site's own palette.
 - **Type**: Arc's font list (Helvetica Neue, Avenir Next, Futura, Georgia, Iowan Old Style, Charter, Menlo, Comic Sans MS), size 90–150%, and text case. Code and icon fonts keep theirs.
-- **Zap element**: the tab reloads once, then click elements to hide them. Each zap lands on the zap shelf; **Restore** brings it back. When similar elements exist, **All ×N** widens the zap to all of them (Arc's “Zap All Related Elements”).
+- **Zap element**: the tab reloads once and a bar appears at the bottom of the page, then click elements to hide them. The bar says **Hid** once a zap is saved. **Done** or Esc finishes, and so does changing anything else in the boost. Each zap lands on the zap shelf; **Restore** brings it back. When similar elements exist, **All ×N** widens the zap to all of them (Arc's “Zap All Related Elements”).
 - **Style element**: click an element to create a CSS rule. The picker offers selector candidates (id / path / class); quick buttons add declarations (hide, bold, text size, width, rounded, flat, padding, text/background colors), and you can add any single-line declaration such as `letter-spacing: 0.02em !important`.
 - **Copy styles**: click an element to copy its current computed styles into a new rule, ready to tweak into overrides. Each rule also has a **Copy CSS** button.
-- **Custom CSS**: `styles.css` is appended after the generated controls, so your CSS wins. **Edit file** opens it in your default editor; saving applies live. Paste/Copy use the clipboard. Preset chips toggle ready-made blocks (reading width, unstick headers, calm motion, clear links, strong focus ring). Your CSS can use `var(--boost-tint)` / `var(--boost-accent)`. Migrated Arc Boost CSS also works: the plugin defines `--arc-palette-*` compatibility variables (background, foregroundPrimary/Secondary/Tertiary, min/maxContrastColor, focus, and friends) derived from the boost's tint, with neutral defaults when no tint is set — pick a tint to steer the palette.
+- **Custom CSS**: `styles.css` is appended after the generated controls, so your CSS wins. **Edit file** opens it in your default editor; click **Apply** after saving, or turn on **Live watch** to apply on save. Panel changes are made on top of what is on disk, so edits from your editor are kept. Paste/Copy use the clipboard. Preset chips toggle ready-made blocks (reading width, unstick headers, calm motion, clear links, strong focus ring). Your CSS can use `var(--boost-tint)` / `var(--boost-accent)`. Migrated Arc Boost CSS also works: the plugin defines `--arc-palette-*` compatibility variables (background, foregroundPrimary/Secondary/Tertiary, min/maxContrastColor, focus, and friends) derived from the boost's tint, with neutral defaults when no tint is set — pick a tint to steer the palette.
 - **Custom JavaScript**: `script.js` runs once per page load (use **Reload matching tabs** after edits). Default world is ISOLATED (DOM access, no page variables — same as Arc's extension-based boosts); MAIN is available per boost. In ISOLATED world your script gets a `boost` helper: `boost.host`, `boost.send(topic, payload)`, `boost.on(topic, handler)` over the Ardia plugin bridge. Errors are caught and logged as `[Boosts]`.
 - **All off** is a kill switch: nothing is injected while it is on.
-- **Panel**: the **Close** button (panel header), `⇧⌘B`, or the “Boosts: Toggle Panel” command hides/shows the panel. Boosts keep applying while it is hidden. (Ardia's dock rails have no built-in close gesture, so the plugin registers its dock at runtime to provide one.) The panel is site-first: when it opens — and when you switch to a tab on another site — it auto-selects that site's boost and shows quick actions on the This-site card (tint swatches, Shuffle, Zap, Style). The full editor is opt-in via **Customize**, with Color / Type / Zap & style / CSS rules / Custom CSS / Custom JS as collapsible sections; boost search lives in the All boosts section.
-- **Pop out**: the **Pop out** button floats the panel as a card over the page (Ardia's `content.overlay` slot — plugins have no separate-window API). **Dock** returns it to the dock; **Close** dismisses the floating card; `⇧⌘B` while popped docks it back. Drag the title to move the card, drag the bottom-right corner to resize — position and size persist. The floating panel follows the active tab like the docked one.
-- **Reload** (Edit boost): re-reads that boost's files from disk, reapplies them, and refreshes its open tabs — use it after editing `styles.css`/`script.js`/`boost.json` externally, or whenever the live page looks stale. (The folder watcher and live style updates cover most edits automatically; Reload is the force-sync.)
-- **Resetting zaps**: each zap on the shelf has **Restore**. **Reset** (in Edit boost) clears all zaps, rules, and color/type controls for that boost, keeping its name, site patterns, and custom CSS/JS. You can also delete entries from the `zaps` array in `boost.json` directly.
+- **Panel**: `⇧⌘B` or “Boosts: Toggle Panel” opens the panel in Ardia's dock beside the page, and closes it again. Ardia draws docks in every window, so the panel shows in all of them and follows the window you are using. **Left** / **Right** switches sides. Boosts keep applying while the panel is closed, and it never opens by itself at startup.
+- **Panel style** (the panel's **Panel** section): **Dock** (default) works as described above. **Split pane** opens a split beside the current page instead, so each window has its own panel. In that style `⇧⌘B` brings the panel to the tab you are on, or docks a pop-out back, and Boosts uses a separate window when the page is already in a three-pane or stacked split.
+- **Undo** and **Redo**: step back and forward through your last 50 boost changes, including zaps, new boosts, and deletes. `⌘⌥Z` and `⌘⌥⇧Z` do the same. The list covers all sites and lasts until Ardia restarts or the boosts folder changes. A change you have since edited in another editor is left alone, and the panel says so.
+- **This site**: the panel selects the current site's boost and shows quick actions (tint swatches, Shuffle, Zap, Style, Edit CSS). **Edit** opens the full editor: Color, Type, Zap & style, CSS rules, Custom CSS, and Custom JavaScript.
+- **Pop out**: moves the panel to its own window, which follows the active tab of the window it came from. **Dock** brings it back.
+- **Live watch** (off by default): watches the boost files and applies CSS and `boost.json` edits as you save, without a reload. JavaScript still needs a reload.
+- **Rescan** (Folder section) picks up boost folders added or removed outside the panel, for example after a `git pull`.
+- **Apply** re-reads one boost's files and applies them. **Reload tab** does the same and also reloads its open pages, which JavaScript changes need.
+- **Resetting zaps**: each zap on the shelf has **Restore**. **Reset edits** (in the editor) clears all zaps, rules, and color/type controls for that boost, keeping its name, site patterns, and custom CSS/JS. You can also delete entries from the `zaps` array in `boost.json` directly.
 
-CSS changes apply live to open tabs. JavaScript and the picker need one tab reload (content scripts only join a page on navigation) — the plugin reloads for you when you start the picker.
+Changes made in the panel apply live to open tabs. JavaScript and the picker need one tab reload (content scripts only join a page on navigation) — the plugin reloads for you when you start the picker.
 
 ## Files and maintenance
 
@@ -61,7 +66,8 @@ boosts/
 
 ```
 node --test test/boosts.test.ts test/engine.test.ts   # unit tests: CSS generation, patterns, engine
-python3 ../tools/validate-boosts.py                    # manifest checks against Ardia's rules
+bun build src/main.ts src/panel.tsx --external 'ardia/*' --outdir /tmp/boosts-build   # the tests don't compile panel.tsx
+ardia plugins check .                                  # manifest check
 ```
 
-Source layout: `src/boosts.ts` (pure logic), `src/engine.ts` (file-backed engine, host-injected), `src/host.ts` (Ardia host adapter), `src/picker.ts` (in-page element picker), `src/panel.tsx` (dock UI), `src/main.ts` (commands + bridge). Ardia hot-reloads the plugin when you save files in its folder.
+Source layout: `src/boosts.ts` (pure logic), `src/engine.ts` (file-backed engine, host-injected), `src/host.ts` (Ardia host adapter), `src/picker.ts` (in-page element picker), `src/panel.tsx` (panel UI), `src/main.ts` (commands + bridge). Ardia hot-reloads the plugin when you save files in its folder.

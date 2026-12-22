@@ -1,5 +1,4 @@
 {
-  "apiVersion": 1,
   "capabilities": {
     "browser": true,
     "chrome": true,
@@ -35,6 +34,14 @@
       {
         "id": "boosts.new-site",
         "title": "Boosts: New Boost for This Site"
+      },
+      {
+        "id": "boosts.undo",
+        "title": "Boosts: Undo"
+      },
+      {
+        "id": "boosts.redo",
+        "title": "Boosts: Redo"
       }
     ],
     "shortcuts": [
@@ -45,6 +52,14 @@
       {
         "command": "boosts.toggle-panel",
         "keys": "mod-shift-b"
+      },
+      {
+        "command": "boosts.undo",
+        "keys": "mod-alt-z"
+      },
+      {
+        "command": "boosts.redo",
+        "keys": "mod-alt-shift-z"
       }
     ],
     "slots": [
@@ -68,5 +83,5 @@
   "main": "src/main.ts",
   "manifest": 3,
   "name": "Boosts",
-  "version": "0.1.23"
+  "version": "0.1.28"
 }

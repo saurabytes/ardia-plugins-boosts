@@ -49,7 +49,7 @@ Researched to build the Ardia Boosts plugin (`boosts/` in this folder). Primary 
 | Code CSS/JS editors | `styles.css` / `script.js` files + panel paste/copy + preset blocks |
 | Rename / Reset all Edits / Delete / Shuffle | Same actions in the panel |
 | Library list + kill switch | Panel list with search, favicons, badges + "All off" switch |
-| `~/Library/Application Support/Arc/boosts/` | `~/.config/ardia/boosts/` (configurable, git-friendly) + one-click Arc import |
+| `~/Library/Application Support/Arc/boosts/` | `~/.config/ardia/boosts/` (configurable, git-friendly) |
 | `--arc-*` variables | `--boost-tint` / `--boost-accent` variables |
 | Boost Gallery / sharing | Removed in Arc (2024); plugin uses file folders you can share via git |
 

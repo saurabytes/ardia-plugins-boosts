@@ -19,20 +19,29 @@ import {
   sanitizeBoost,
   serializeBoostJson,
   themeSpecFor,
+  upsertDeclaration,
   validSelector,
+  zapSelector,
+  ZAP_LAYER_CODE,
   type Boost,
   type Rule,
   type Zap,
 } from "./boosts.ts";
-import { PICKER_CODE, PICKER_ID, TOPIC_PICK_START } from "./picker.ts";
+import { PICKER_CODE, PICKER_ID, TOPIC_PICK_APPLIED, TOPIC_PICK_START, TOPIC_PICK_STOP } from "./picker.ts";
 
-export const POPOUT_URL = "ardia://plugin/boosts/panel";
 const BOOSTS_PAGE_PREFIX = "ardia://plugin/boosts/";
+const BOOSTS_PANEL_PAGE = /^ardia:\/\/plugin\/boosts\/(?:panel|popout)-/i;
+const PICK_TIMEOUT_MS = 180000;
+const SCRIPTS_READY_MS = 3000;
+const PICKER_READY_MS = 6000;
+const MAX_SCRIPT_MATCHES = 32;
 
 export interface SplitLike {
   id: string;
   windowId: string;
   tabs: string[];
+  orientation?: "horizontal" | "vertical";
+  sizes?: number[];
 }
 
 export interface TabLike {
@@ -82,6 +91,9 @@ export interface Host {
   unregisterStyle(id: string): boolean;
   registerScript(script: ScriptRegistration): string;
   unregisterScript(id: string): boolean;
+  // Calls back each time Ardia has finished putting registered scripts and
+  // styles into the browser, which happens after the register call returns.
+  onScriptsReady?(listener: () => void): () => void;
   listRegistrations(): { scripts: { id: string }[]; styles: { id: string }[] };
   applyForSite(site: string, spec: Record<string, unknown> | null): boolean;
   activeTab(): TabLike | null;
@@ -95,18 +107,11 @@ export interface Host {
   separateSplit?(splitId: string): Promise<void>;
   openWindow?(url: string): Promise<{ windowId?: string; tabId?: string; little?: boolean } | void>;
   closeWindow?(windowId: string, little?: boolean): Promise<void>;
+  windowExists?(windowId: string): Promise<boolean>;
   focusTab?(tabId: string): Promise<void>;
   closeTab?(tabId: string): Promise<void>;
   broadcast(topic: string, payload: unknown): number;
   notify(title: string, body: string): Promise<void>;
-  registerDock(options: {
-    id: string;
-    title: string;
-    edge: string;
-    view: string;
-    export?: string;
-    props?: unknown;
-  }): Promise<number>;
   registerSlot(options: {
     slot: string;
     key?: string;
@@ -115,17 +120,78 @@ export interface Host {
     export?: string;
     props?: unknown;
   }): Promise<number>;
+  registerDock?(options: {
+    id: string;
+    title: string;
+    edge: "left" | "right";
+    view: string;
+    export?: string;
+    props?: unknown;
+  }): Promise<number>;
   unregisterMount(handle: number): Promise<boolean>;
 }
+
+// How the panel opens: in Ardia's own dock (the default), which every window
+// shows, or as a split pane beside the page, one per window.
+export type PanelStyle = "dock" | "split";
 
 export interface Settings {
   dir?: string;
   allOff?: boolean;
   watchMode?: boolean;
   seeded?: boolean;
-  sidebarWidth?: number;
   sidebarSide?: "left" | "right";
-  popGeom?: { x: number; y: number; w: number; h: number };
+  panel?: PanelStyle;
+}
+
+// One change to a boost. A missing side means the boost did not exist then.
+interface HistoryEntry {
+  boostId: string;
+  before: Boost | null;
+  after: Boost | null;
+}
+
+export interface HistoryStep {
+  boostId: string;
+  boostName: string;
+  what: string;
+  exists: boolean;
+  needsReload: boolean;
+}
+
+const MAX_HISTORY = 50;
+
+const FIELD_NAMES: Partial<Record<keyof Boost, string>> = {
+  name: "name",
+  matches: "site patterns",
+  enabled: "on/off",
+  tint: "tint",
+  font: "font",
+  scale: "text size",
+  textCase: "text case",
+  zaps: "zaps",
+  rules: "CSS rules",
+  css: "custom CSS",
+  js: "custom JavaScript",
+  runAt: "script settings",
+  world: "script settings",
+};
+
+function sameValue(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function changedFields(a: Boost, b: Boost): (keyof Boost)[] {
+  return (Object.keys(b) as (keyof Boost)[]).filter(
+    (field) => field !== "id" && field !== "createdAt" && field !== "updatedAt" && !sameValue(a[field], b[field]),
+  );
+}
+
+function describeChange({ before, after }: HistoryEntry): string {
+  if (!before) return "new boost";
+  if (!after) return "delete";
+  const names = [...new Set(changedFields(before, after).map((field) => FIELD_NAMES[field] ?? "color"))];
+  return names.length > 2 ? "several settings" : names.join(" and ");
 }
 
 export interface LiveUpdate {
@@ -163,21 +229,33 @@ export function createEngine(host: Host) {
   interface WindowPanel {
     mountId: number;
     windowId: string;
-    pageKey: string;
     pageUrl: string;
     slotHandle: number;
     panelTabId: string;
     popWindowId?: string;
     popLittle?: boolean;
     targetTabId: string;
-    splitId: string | null;
     side: "left" | "right";
     popped: boolean;
+    // Whether Ardia has ever reported this tab / window. A pop-out that was
+    // never reported cannot be declared closed just because it is not listed.
+    tabSeen: boolean;
+    windowSeen: boolean;
   }
   const windowPanels = new Map<string, WindowPanel>();
   const liveMounts = new Map<number, WindowPanel>();
+  // Ardia's own dock, used by the "dock" style only. It belongs to the whole
+  // browser rather than one window, so there is at most one.
+  const DOCK_WATCH_KEY = "dock";
+  let nativeDock: { mountId: number; handle: number; side: "left" | "right" } | null = null;
+  // Mounts whose tab or window is still opening. Their view may already be
+  // rendering, so they count as live.
+  const openingMounts = new Set<number>();
+  // Page keys carry a per-run id so panel tabs restored from an earlier run
+  // can never attach to a mount from this one.
+  const sessionId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   let nextMountId = 0;
-  let panelOpens = 0;
+  let panelError = "";
   let panelOpQueue: Promise<unknown> = Promise.resolve();
   const lastWebTabByWindow = new Map<string, TabLike>();
   let lastWebTabGlobal: TabLike | null = null;
@@ -185,6 +263,18 @@ export function createEngine(host: Host) {
   function enqueuePanelOp<T>(fn: () => Promise<T>): Promise<T> {
     const next = panelOpQueue.then(fn, fn);
     panelOpQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  // Everything that reads or writes boost files runs one at a time, so
+  // overlapping edits build on each other instead of overwriting.
+  let fileOpQueue: Promise<unknown> = Promise.resolve();
+  function enqueueFileOp<T>(fn: () => Promise<T>): Promise<T> {
+    const next = fileOpQueue.then(fn, fn);
+    fileOpQueue = next.then(
       () => undefined,
       () => undefined,
     );
@@ -209,60 +299,48 @@ export function createEngine(host: Host) {
     }
   }
 
+  // The tab a panel or command acts on. With a windowId this never leaves that
+  // window while it still has tabs, so one window's panel cannot read, zap, or
+  // reload another window's page. A pop-out whose original window is gone
+  // follows the most recent web tab instead.
   function resolveTargetTab(windowId?: string): TabLike | null {
+    const scoped = windowId !== undefined && windowId.trim() !== "" && windowId !== DEFAULT_WINDOW;
     const direct = host.activeTab();
-    if (direct && isWebUrl(direct.url)) {
-      rememberWebTab(direct);
-      if (!windowId || windowId === DEFAULT_WINDOW || direct.windowId === windowId) {
-        return direct;
-      }
-    }
+    if (direct && isWebUrl(direct.url)) rememberWebTab(direct);
+    if (direct && !isBoostsPageUrl(direct.url) && (!scoped || direct.windowId === windowId)) return direct;
+
     const tabs = host.listTabs();
-    const webTabs = tabs.filter((t) => isWebUrl(t.url));
-    if (windowId && windowId !== DEFAULT_WINDOW) {
-      const inWindow = webTabs.filter((t) => t.windowId === windowId);
+    const byRecency = (a: TabLike, b: TabLike) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0);
+    if (scoped) {
+      const inWindow = tabs.filter((t) => t.windowId === windowId);
+      const pages = inWindow.filter((t) => !isBoostsPageUrl(t.url));
       const tracked = windowPanels.get(windowId);
-      if (tracked) {
-        const paired = inWindow.find((t) => t.id === tracked.targetTabId);
-        if (paired && paired.active) {
-          rememberWebTab(paired);
-          return paired;
-        }
-      }
-      const activeInWindow = inWindow.find((t) => t.active);
-      if (activeInWindow) {
-        rememberWebTab(activeInWindow);
-        return activeInWindow;
+      const paired = tracked ? pages.find((t) => t.id === tracked.targetTabId) : undefined;
+      if (paired && (paired.active || direct?.id === tracked?.panelTabId)) {
+        rememberWebTab(paired);
+        return paired;
       }
       const remembered = lastWebTabByWindow.get(windowId);
-      if (remembered) {
-        const stillOpen = inWindow.find((t) => t.id === remembered.id);
-        if (stillOpen) {
-          rememberWebTab(stillOpen);
-          return stillOpen;
-        }
+      const found =
+        pages.filter((t) => t.active && isWebUrl(t.url)).sort(byRecency)[0] ??
+        pages.find((t) => t.active) ??
+        pages.find((t) => t.id === remembered?.id) ??
+        pages.filter((t) => isWebUrl(t.url)).sort(byRecency)[0] ??
+        pages[0];
+      if (found) {
+        rememberWebTab(found);
+        return found;
       }
-      if (inWindow.length > 0) {
-        inWindow.sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0));
-        rememberWebTab(inWindow[0]);
-        return inWindow[0];
-      }
+      if (inWindow.length > 0) return null;
     }
-    if (lastWebTabGlobal) {
-      const stillOpen = webTabs.find((t) => t.id === lastWebTabGlobal!.id);
-      if (stillOpen) {
-        rememberWebTab(stillOpen);
-        return stillOpen;
-      }
-    }
+    const webTabs = tabs.filter((t) => isWebUrl(t.url));
+    const last = lastWebTabGlobal ? webTabs.find((t) => t.id === lastWebTabGlobal?.id) : undefined;
     const activeWeb = webTabs.filter((t) => t.active);
-    const pool = activeWeb.length > 0 ? activeWeb : webTabs;
-    if (pool.length > 0) {
-      pool.sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0));
-      rememberWebTab(pool[0]);
-      return pool[0];
+    const web = last ?? (activeWeb.length > 0 ? activeWeb : webTabs).sort(byRecency)[0];
+    if (web) {
+      rememberWebTab(web);
+      return web;
     }
-    if (direct && !isBoostsPageUrl(direct.url)) return direct;
     return tabs.find((t) => t.active && !isBoostsPageUrl(t.url)) ?? tabs.find((t) => !isBoostsPageUrl(t.url)) ?? null;
   }
 
@@ -277,38 +355,120 @@ export function createEngine(host: Host) {
     return windowKeyOf(resolveTargetTab());
   }
 
-  async function disposePanelEntry(entry: WindowPanel): Promise<boolean> {
+  // What a keyboard or menu command should act on, including when the Boosts
+  // pane or pop-out itself has focus.
+  function commandTarget(): TabLike | null {
+    return resolveTargetTab(resolveWindowKey());
+  }
+
+  function failPanel(message: string, error?: unknown): false {
+    panelError = error === undefined ? message : `${message} ${errorText(error)}`;
+    return false;
+  }
+
+  function trackPanel(entry: WindowPanel): void {
+    windowPanels.set(entry.windowId, entry);
+    liveMounts.set(entry.mountId, entry);
+  }
+
+  function forgetPanel(entry: WindowPanel): void {
     liveMounts.delete(entry.mountId);
-    const current = windowPanels.get(entry.windowId);
-    if (current && current.mountId === entry.mountId) {
-      windowPanels.delete(entry.windowId);
-    }
-    watchedBoosts.delete(entry.windowId);
+    if (windowPanels.get(entry.windowId)?.mountId === entry.mountId) windowPanels.delete(entry.windowId);
+    if (!windowPanels.has(entry.windowId)) watchedBoosts.delete(entry.windowId);
     void syncSubWatches();
-    let ok = true;
+  }
+
+  async function unregisterSlot(handle: number): Promise<void> {
+    try {
+      await host.unregisterMount(handle);
+    } catch {
+      // The mount may already be gone.
+    }
+  }
+
+  async function windowExists(windowId: string | undefined): Promise<boolean> {
+    if (!windowId || !host.windowExists) return false;
+    try {
+      return await host.windowExists(windowId);
+    } catch {
+      return false;
+    }
+  }
+
+  // Little Ardia tabs may be missing from the tab list, so a pop-out only
+  // counts as closed once something that used to report it stops doing so.
+  async function isEntryAlive(entry: WindowPanel): Promise<boolean> {
+    const tabs = host.listTabs();
+    if (!entry.panelTabId) {
+      entry.panelTabId = tabs.find((t) => t.url.toLowerCase() === entry.pageUrl.toLowerCase())?.id ?? "";
+    }
+    if (entry.panelTabId && tabs.some((t) => t.id === entry.panelTabId)) {
+      entry.tabSeen = true;
+      return true;
+    }
+    if (entry.tabSeen || !entry.popped) return false;
+    if (await windowExists(entry.popWindowId)) {
+      entry.windowSeen = true;
+      return true;
+    }
+    return !entry.windowSeen;
+  }
+
+  // Closes a panel's tab or window, then forgets it. Returns false, still
+  // tracking the panel, when Ardia would not close it.
+  async function disposePanelEntry(entry: WindowPanel): Promise<boolean> {
     if (entry.popped && entry.popWindowId && host.closeWindow) {
       try {
         await host.closeWindow(entry.popWindowId, entry.popLittle);
-      } catch {
-        // Window may already be closed; fall through to tab close check.
+      } catch (error) {
+        // Already closed is fine; still open is not.
+        if (await windowExists(entry.popWindowId)) return failPanel("Ardia could not close the Boosts window.", error);
       }
     }
-    if (entry.panelTabId && host.closeTab) {
-      const stillExists = host.listTabs().some((t) => t.id === entry.panelTabId);
-      if (stillExists) {
-        try {
-          await host.closeTab(entry.panelTabId);
-        } catch {
-          ok = false;
-        }
+    if (entry.panelTabId && host.closeTab && host.listTabs().some((t) => t.id === entry.panelTabId)) {
+      try {
+        await host.closeTab(entry.panelTabId);
+      } catch (error) {
+        return failPanel("Ardia could not close the Boosts tab.", error);
       }
     }
+    forgetPanel(entry);
+    await unregisterSlot(entry.slotHandle);
+    return true;
+  }
+
+  // Closes the panel a new one just replaced. If Ardia will not close it, the
+  // new one goes instead, so a window never ends up with two.
+  async function finishReplacing(old: WindowPanel, next: WindowPanel): Promise<boolean> {
+    if (await disposePanelEntry(old)) return true;
+    const reason = panelError;
+    await disposePanelEntry(next);
+    trackPanel(old);
+    return failPanel(reason);
+  }
+
+  async function windowSplits(windowId: string): Promise<SplitLike[]> {
+    return host.listSplits ? host.listSplits(windowId === DEFAULT_WINDOW ? undefined : windowId) : [];
+  }
+
+  // Ardia splits hold at most three panes, and adding a side panel to a
+  // stacked split would flatten it. Both cases use a pop-out instead.
+  async function hasRoomForPanel(windowId: string, targetTabId: string, panelTabId: string): Promise<boolean> {
     try {
-      await host.unregisterMount(entry.slotHandle);
+      const split = (await windowSplits(windowId)).find((s) => s.tabs.includes(targetTabId));
+      const others = split ? split.tabs.filter((id) => id !== panelTabId) : [];
+      return others.length < 2 || (others.length === 2 && split?.orientation !== "vertical");
     } catch {
-      ok = false;
+      return true;
     }
-    return ok;
+  }
+
+  async function resizeSplit(splitId: string, sizes: number[]): Promise<void> {
+    try {
+      await host.resizeSplit?.(splitId, sizes);
+    } catch {
+      // Resizing is best-effort.
+    }
   }
 
   async function pairSplitForTab(
@@ -316,386 +476,439 @@ export function createEngine(host: Host) {
     panelTabId: string,
     targetTabId: string,
     side: "left" | "right",
-  ): Promise<string | null> {
-    if (!host.createSplit) return null;
-    const splits = host.listSplits ? await host.listSplits(windowId === DEFAULT_WINDOW ? undefined : windowId) : [];
-    const existingPanelSplit = splits.find((s) => s.tabs.includes(panelTabId));
-    if (existingPanelSplit && host.removeSplitTab) {
+  ): Promise<void> {
+    if (!host.createSplit) throw new Error("Split view is not available.");
+    if ((await windowSplits(windowId)).some((s) => s.tabs.includes(panelTabId))) {
       try {
-        await host.removeSplitTab(panelTabId);
+        await host.removeSplitTab?.(panelTabId);
       } catch {
-        // Ignore if already removed.
+        // Already out of its split.
       }
     }
-    const freshSplits = host.listSplits ? await host.listSplits(windowId === DEFAULT_WINDOW ? undefined : windowId) : splits;
-    const targetSplit = freshSplits.find((s) => s.tabs.includes(targetTabId));
-    let paneTabs: string[];
-    let sizes: number[];
-    if (targetSplit) {
-      const others = targetSplit.tabs.filter((id) => id !== panelTabId);
-      if (others.length >= 3) {
-        return null;
+    const current = (await windowSplits(windowId)).find((s) => s.tabs.includes(targetTabId));
+    const others = current ? current.tabs.filter((id) => id !== panelTabId) : [targetTabId];
+    // Keep the user's own pane proportions inside the space left over.
+    const weights = others.map((id) => (current?.sizes ? current.sizes[current.tabs.indexOf(id)] || 1 : 1));
+    const panelShare = others.length === 2 ? 26 : 28;
+    const total = weights.reduce((sum, weight) => sum + weight, 0);
+    const otherSizes = weights.map((weight) => ((100 - panelShare) * weight) / total);
+    if (current) await host.separateSplit?.(current.id);
+    try {
+      const created = await host.createSplit(
+        side === "left" ? [panelTabId, ...others] : [...others, panelTabId],
+        "horizontal",
+      );
+      await resizeSplit(created.id, side === "left" ? [panelShare, ...otherSizes] : [...otherSizes, panelShare]);
+    } catch (error) {
+      if (current && others.length > 1) {
+        try {
+          const restored = await host.createSplit(others, current.orientation ?? "horizontal");
+          await resizeSplit(restored.id, weights);
+        } catch {
+          // The original error is the one worth reporting.
+        }
       }
-      if (host.separateSplit) {
-        await host.separateSplit(targetSplit.id);
-      }
-      paneTabs = side === "left" ? [panelTabId, ...others] : [...others, panelTabId];
-      sizes = others.length === 2 ? (side === "left" ? [26, 37, 37] : [37, 37, 26]) : side === "left" ? [28, 72] : [72, 28];
-    } else {
-      paneTabs = side === "left" ? [panelTabId, targetTabId] : [targetTabId, panelTabId];
-      sizes = side === "left" ? [28, 72] : [72, 28];
+      throw error;
     }
-    const created = await host.createSplit(paneTabs, "horizontal");
-    if (host.resizeSplit) {
-      try {
-        await host.resizeSplit(created.id, sizes);
-      } catch {
-        // Resize is best-effort.
-      }
-    }
-    return created.id;
   }
 
-  // Per-window native split pane + standalone pop-out window (zero <NativeSlot />):
-  // - Never uses content.root wrap / <NativeSlot />, avoiding Ardia's upstream
-  //   GPUI retained-subtree splicing + Portal bug where hovering or setState
-  //   hides/re-renders the webpage.
-  // - Never uses global registerDock, so opening Boosts in one window leaves
-  //   every other Ardia window completely untouched, and multiple windows can
-  //   run independent Boosts panels simultaneously.
-  async function openSplitPanelUnlocked(wKey: string, targetTab: TabLike, side: "left" | "right"): Promise<boolean> {
-    const existing = windowPanels.get(wKey);
-    const panelTabAlive = existing && host.listTabs().some((t) => t.id === existing.panelTabId);
-    if (existing && panelTabAlive && !existing.popped && existing.targetTabId === targetTab.id && existing.side === side) {
-      return true;
-    }
-    // Reuse existing split tab in this window when switching side or moving to another tab!
-    if (existing && panelTabAlive && !existing.popped && host.createSplit) {
-      try {
-        const splitId = await pairSplitForTab(wKey, existing.panelTabId, targetTab.id, side);
-        if (splitId) {
-          existing.targetTabId = targetTab.id;
-          existing.splitId = splitId;
-          existing.side = side;
-          return true;
-        }
-      } catch {
-        // Fall through to fresh mount if moving failed.
-      }
-    }
-    const hadExisting = Boolean(existing && panelTabAlive);
-    if (existing) {
-      await disposePanelEntry(existing);
-    }
-    if (!host.newTab || !host.createSplit) return false;
+  async function registerPanelPage(
+    kind: "split" | "popout",
+    wKey: string,
+  ): Promise<{ mountId: number; pageUrl: string; slotHandle: number }> {
     const mountId = ++nextMountId;
-    const pageKey = `boosts/panel-${mountId}`;
-    const pageUrl = `ardia://plugin/${pageKey}`;
-    let slotHandle: number;
+    const pageKey = `boosts/${kind === "split" ? "panel" : "popout"}-${sessionId}-${mountId}`;
+    openingMounts.add(mountId);
     try {
-      slotHandle = await host.registerSlot({
+      const slotHandle = await host.registerSlot({
         slot: "page.root",
         key: pageKey,
         mode: "replace",
         view: "src/panel.tsx",
         export: "default",
-        props: { mode: "split", windowId: wKey, mountId },
+        props: { mode: kind, windowId: wKey, mountId },
       });
-    } catch {
-      return false;
+      return { mountId, pageUrl: `ardia://plugin/${pageKey}`, slotHandle };
+    } catch (error) {
+      openingMounts.delete(mountId);
+      throw error;
+    }
+  }
+
+  // Panels are Ardia pages of their own: a split pane beside the tab, or a
+  // separate window. They never wrap page content, so hovering or updating the
+  // panel cannot re-render the website, and other windows are left alone.
+  async function openSplitPanelUnlocked(wKey: string, targetTab: TabLike, side: "left" | "right"): Promise<boolean> {
+    const existing = windowPanels.get(wKey);
+    const alive = existing ? await isEntryAlive(existing) : false;
+    if (existing && alive && !existing.popped && existing.targetTabId === targetTab.id && existing.side === side) {
+      return true;
+    }
+    if (!(await hasRoomForPanel(wKey, targetTab.id, existing?.panelTabId ?? ""))) {
+      return openPopoutUnlocked(wKey, targetTab);
+    }
+    // Reuse the pane when switching sides or moving to another tab.
+    if (existing && alive && !existing.popped) {
+      try {
+        await pairSplitForTab(wKey, existing.panelTabId, targetTab.id, side);
+        existing.targetTabId = targetTab.id;
+        existing.side = side;
+        return true;
+      } catch {
+        // Fall through to a fresh pane.
+      }
+    }
+    // A pop-out stays open until its replacement is ready.
+    const replaced = existing && alive && existing.popped ? existing : null;
+    if (existing && !replaced && !(await disposePanelEntry(existing))) return false;
+    if (!host.newTab || !host.createSplit) return failPanel("This Ardia build has no split view support.");
+
+    let page: Awaited<ReturnType<typeof registerPanelPage>>;
+    try {
+      page = await registerPanelPage("split", wKey);
+    } catch (error) {
+      return failPanel("Could not open the Boosts panel.", error);
     }
     let panelTabId = "";
+    let entry: WindowPanel;
     try {
       const opened = await host.newTab({
         window: wKey === DEFAULT_WINDOW ? undefined : wKey,
         profile: targetTab.profile,
-        url: pageUrl,
+        url: page.pageUrl,
         background: true,
       });
       panelTabId = opened.tabId;
-      const splitId = await pairSplitForTab(wKey, panelTabId, targetTab.id, side);
-      if (!splitId) {
-        // Active tab is already in a 3-pane split — fall back to a standalone window!
-        if (host.closeTab) {
-          try {
-            await host.closeTab(panelTabId);
-          } catch {
-            // Ignore cleanup error.
-          }
-        }
-        try {
-          await host.unregisterMount(slotHandle);
-        } catch {
-          // Ignore cleanup error.
-        }
-        return openPopoutUnlocked(wKey, targetTab);
-      }
-      const mounted: WindowPanel = {
-        mountId,
+      await pairSplitForTab(wKey, panelTabId, targetTab.id, side);
+      entry = {
+        ...page,
         windowId: wKey,
-        pageKey,
-        pageUrl,
-        slotHandle,
         panelTabId,
         targetTabId: targetTab.id,
-        splitId,
         side,
         popped: false,
+        tabSeen: true,
+        windowSeen: false,
       };
-      windowPanels.set(wKey, mounted);
-      liveMounts.set(mountId, mounted);
-      if (!hadExisting) panelOpens += 1;
-      return true;
-    } catch {
-      if (panelTabId && host.closeTab) {
+      trackPanel(entry);
+    } catch (error) {
+      if (panelTabId) {
         try {
-          await host.closeTab(panelTabId);
+          await host.closeTab?.(panelTabId);
         } catch {
-          // Ignore cleanup error.
+          // The tab may already be gone.
         }
       }
-      try {
-        await host.unregisterMount(slotHandle);
-      } catch {
-        // Ignore cleanup error.
-      }
-      return false;
+      if (!replaced) watchedBoosts.delete(wKey);
+      await unregisterSlot(page.slotHandle);
+      return failPanel("Could not open the Boosts panel.", error);
+    } finally {
+      openingMounts.delete(page.mountId);
     }
+    return replaced ? finishReplacing(replaced, entry) : true;
   }
 
   async function openPopoutUnlocked(wKey: string, targetTab: TabLike | null): Promise<boolean> {
     const existing = windowPanels.get(wKey);
-    const panelTabAlive = existing && host.listTabs().some((t) => t.id === existing.panelTabId);
-    if (existing && panelTabAlive && existing.popped) {
-      if (host.focusTab) {
-        try {
-          await host.focusTab(existing.panelTabId);
-        } catch {
-          // Best-effort focus.
-        }
+    const alive = existing ? await isEntryAlive(existing) : false;
+    if (existing && alive && existing.popped) {
+      try {
+        await host.focusTab?.(existing.panelTabId);
+        return true;
+      } catch {
+        // Focus can fail for a window that is open. Only reopen when nothing
+        // confirms that it still exists.
+        if (existing.tabSeen || existing.windowSeen) return true;
       }
-      return true;
     }
-    if (existing) {
-      await disposePanelEntry(existing);
-    }
-    if (!host.openWindow) return false;
-    const mountId = ++nextMountId;
-    const pageKey = `boosts/popout-${mountId}`;
-    const pageUrl = `ardia://plugin/${pageKey}`;
-    let slotHandle: number;
+    const replaced = existing && alive && !existing.popped ? existing : null;
+    if (existing && !replaced && !(await disposePanelEntry(existing))) return false;
+    if (!host.openWindow) return failPanel("This Ardia build cannot open a Boosts window.");
+
+    let page: Awaited<ReturnType<typeof registerPanelPage>>;
     try {
-      slotHandle = await host.registerSlot({
-        slot: "page.root",
-        key: pageKey,
-        mode: "replace",
-        view: "src/panel.tsx",
-        export: "default",
-        props: { mode: "popout", windowId: wKey, mountId },
-      });
-    } catch {
-      return false;
+      page = await registerPanelPage("popout", wKey);
+    } catch (error) {
+      return failPanel("Could not open the Boosts window.", error);
     }
+    let entry: WindowPanel;
     try {
-      const opened = await host.openWindow(pageUrl);
-      const popTab =
-        (opened && typeof opened === "object" && opened.tabId
-          ? { id: opened.tabId }
-          : host.listTabs().find((t) => t.url.toLowerCase() === pageUrl.toLowerCase())) ?? null;
-      const mounted: WindowPanel = {
-        mountId,
+      const opened = (await host.openWindow(page.pageUrl)) || {};
+      entry = {
+        ...page,
         windowId: wKey,
-        pageKey,
-        pageUrl,
-        slotHandle,
-        panelTabId: popTab?.id ?? "",
-        popWindowId: opened && typeof opened === "object" ? opened.windowId : undefined,
-        popLittle: opened && typeof opened === "object" ? opened.little : undefined,
+        panelTabId: opened.tabId ?? "",
+        popWindowId: opened.windowId || undefined,
+        popLittle: opened.little,
         targetTabId: targetTab?.id ?? "",
-        splitId: null,
         side: sidebarSide(),
         popped: true,
+        tabSeen: false,
+        windowSeen: false,
       };
-      windowPanels.set(wKey, mounted);
-      liveMounts.set(mountId, mounted);
+      trackPanel(entry);
+      await isEntryAlive(entry);
+    } catch (error) {
+      await unregisterSlot(page.slotHandle);
+      return failPanel("Could not open the Boosts window.", error);
+    } finally {
+      openingMounts.delete(page.mountId);
+    }
+    return replaced ? finishReplacing(replaced, entry) : true;
+  }
+
+  async function closeDockUnlocked(): Promise<boolean> {
+    if (!nativeDock) return true;
+    try {
+      await host.unregisterMount(nativeDock.handle);
+    } catch (error) {
+      return failPanel("Ardia could not close the Boosts dock.", error);
+    }
+    nativeDock = null;
+    watchedBoosts.delete(DOCK_WATCH_KEY);
+    void syncSubWatches();
+    return true;
+  }
+
+  // Registering the same dock id again replaces the old one in a single step,
+  // so changing sides never shows two docks or none.
+  async function mountDockUnlocked(side: "left" | "right"): Promise<boolean> {
+    if (nativeDock?.side === side) return true;
+    if (!host.registerDock) return failPanel("This Ardia build has no dock support.");
+    const mountId = ++nextMountId;
+    openingMounts.add(mountId);
+    try {
+      const handle = await host.registerDock({
+        id: "boosts.panel",
+        title: "Boosts",
+        edge: side,
+        view: "src/panel.tsx",
+        export: "default",
+        props: { mode: "dock", mountId },
+      });
+      const old = nativeDock;
+      nativeDock = { mountId, handle, side };
+      if (old) await unregisterSlot(old.handle);
       return true;
-    } catch {
-      try {
-        await host.unregisterMount(slotHandle);
-      } catch {
-        // Ignore cleanup error.
-      }
-      return false;
+    } catch (error) {
+      return failPanel("Could not dock the Boosts panel.", error);
+    } finally {
+      openingMounts.delete(mountId);
     }
   }
 
-  function openPanel(windowId?: string, options?: { popped?: boolean }): Promise<boolean> {
-    return enqueuePanelOp(async () => {
-      const targetTab = resolveTargetTab(windowId);
-      const wKey = windowId && windowId.trim() ? windowId : windowKeyOf(targetTab);
-      if (options?.popped) return openPopoutUnlocked(wKey, targetTab);
-      if (!targetTab) return false;
-      return openSplitPanelUnlocked(wKey, targetTab, sidebarSide());
+  // The dock shows in every window, so it replaces every other Boosts panel.
+  async function openDockUnlocked(): Promise<boolean> {
+    if (!(await mountDockUnlocked(sidebarSide()))) return false;
+    for (const entry of [...windowPanels.values()]) {
+      if (await disposePanelEntry(entry)) continue;
+      const reason = panelError;
+      await closeDockUnlocked();
+      return failPanel(reason);
+    }
+    return true;
+  }
+
+  // Swaps the dock for the per-window panel that `open` creates. Whichever one
+  // cannot be completed leaves the other in place.
+  async function replaceDock(wKey: string, open: () => Promise<boolean>): Promise<boolean> {
+    if (!(await open())) return false;
+    if (await closeDockUnlocked()) return true;
+    const reason = panelError;
+    const entry = windowPanels.get(wKey);
+    if (entry) await disposePanelEntry(entry);
+    return failPanel(reason);
+  }
+
+  function panelStyle(): PanelStyle {
+    return settings.panel === "split" ? "split" : "dock";
+  }
+
+  // Saves a panel setting around the move that applies it. The value is in
+  // place before the move, because the moved panel reads it as it first draws.
+  async function withSetting<K extends "panel" | "sidebarSide">(
+    key: K,
+    value: Settings[K],
+    move: () => Promise<boolean>,
+  ): Promise<boolean> {
+    const old = settings[key];
+    settings = { ...settings, [key]: value };
+    let moved = false;
+    try {
+      moved = await move();
+    } finally {
+      if (!moved) settings = { ...settings, [key]: old };
+    }
+    if (moved) await host.storageSet(SETTINGS_KEY, settings);
+    return moved;
+  }
+
+  // Changes how the panel opens and moves the one in this window to match.
+  // The old style stays if that move fails.
+  function setPanelStyle(style: PanelStyle, windowId?: string): Promise<boolean> {
+    return panelAction(async () => {
+      if (style === panelStyle()) return true;
+      const wKey = resolveWindowKey(windowId);
+      const moved = await withSetting("panel", style, async () => {
+        if (style === "split") return !nativeDock || replaceDock(wKey, () => splitUnlocked(wKey));
+        const here = windowPanels.get(wKey);
+        return !here || here.popped || openDockUnlocked();
+      });
+      if (!moved) return false;
+      let ok = true;
+      if (style === "dock") {
+        for (const entry of [...windowPanels.values()]) {
+          if (!entry.popped && !(await disposePanelEntry(entry))) ok = false;
+        }
+      }
+      return ok;
     });
   }
 
-  async function closePanelUnlocked(windowId?: string, mountId?: number): Promise<boolean> {
-    const wKey = resolveWindowKey(windowId);
-    const toRemove = new Map<number, WindowPanel>();
-    const byWindow = windowPanels.get(wKey);
-    if (byWindow) toRemove.set(byWindow.mountId, byWindow);
-    if (typeof mountId === "number") {
-      const byMount = liveMounts.get(mountId);
-      if (byMount) toRemove.set(byMount.mountId, byMount);
-    }
-    if (toRemove.size === 0) {
-      // Fallback: if closing from static ardia://plugin/boosts/panel tab.
-      const direct = host.activeTab();
-      if (direct && isBoostsPageUrl(direct.url) && host.closeTab) {
-        try {
-          await host.closeTab(direct.id);
-        } catch {
-          return false;
-        }
-      }
-      return true;
-    }
-    let ok = true;
-    for (const entry of toRemove.values()) {
-      const removed = await disposePanelEntry(entry);
-      if (!removed) ok = false;
-    }
-    return ok;
+  // Queued panel operation that starts with a clean error state.
+  function panelAction(fn: () => Promise<boolean>): Promise<boolean> {
+    return enqueuePanelOp(async () => {
+      panelError = "";
+      return fn();
+    });
+  }
+
+  // Puts the panel in its place beside the page: the dock, or a split pane.
+  function dockUnlocked(windowId?: string): Promise<boolean> {
+    return panelStyle() === "dock" ? openDockUnlocked() : splitUnlocked(windowId);
+  }
+
+  function splitUnlocked(windowId?: string): Promise<boolean> {
+    const targetTab = resolveTargetTab(windowId);
+    if (!targetTab) return Promise.resolve(failPanel("Open a tab in this window first, then open Boosts."));
+    const wKey = windowId && windowId.trim() ? windowId : windowKeyOf(targetTab);
+    return openSplitPanelUnlocked(wKey, targetTab, sidebarSide());
+  }
+
+  // Makes sure a panel is showing. A pop-out already does that job, so it is
+  // left where it is; dockBack() is the way to dock it.
+  function openPanel(windowId?: string): Promise<boolean> {
+    return panelAction(async () => {
+      if (nativeDock) return true;
+      const existing = windowPanels.get(resolveWindowKey(windowId));
+      if (existing?.popped && (await isEntryAlive(existing))) return true;
+      return dockUnlocked(windowId);
+    });
+  }
+
+  function dockBack(windowId?: string): Promise<boolean> {
+    return panelAction(() => dockUnlocked(windowId));
+  }
+
+  function popOut(windowId?: string): Promise<boolean> {
+    return panelAction(() => {
+      const targetTab = resolveTargetTab(windowId);
+      const wKey = windowId && windowId.trim() ? windowId : windowKeyOf(targetTab);
+      return replaceDock(wKey, () => openPopoutUnlocked(wKey, targetTab));
+    });
   }
 
   function closePanel(windowId?: string, mountId?: number): Promise<boolean> {
-    return enqueuePanelOp(() => closePanelUnlocked(windowId, mountId));
+    return panelAction(async () => {
+      if (nativeDock && mountId === nativeDock.mountId) return closeDockUnlocked();
+      const direct = host.activeTab();
+      // The static ardia://plugin/boosts/panel page has no window or mount.
+      if (!windowId && mountId === undefined && direct && isBoostsPageUrl(direct.url)) {
+        const tracked = [...windowPanels.values()].some((entry) => entry.panelTabId === direct.id);
+        if (!tracked) {
+          try {
+            await host.closeTab?.(direct.id);
+            return true;
+          } catch (error) {
+            return failPanel("Ardia could not close the Boosts tab.", error);
+          }
+        }
+      }
+      const byWindow = windowPanels.get(resolveWindowKey(windowId));
+      const byMount = mountId === undefined ? undefined : liveMounts.get(mountId);
+      let ok = mountId === undefined ? await closeDockUnlocked() : true;
+      for (const entry of new Set([byWindow, byMount])) {
+        if (entry && !(await disposePanelEntry(entry))) ok = false;
+      }
+      return ok;
+    });
   }
 
+  // Resolves true when a panel was opened or brought to the current tab, false
+  // when it was closed or a pop-out was docked back into a split. Failures land
+  // in lastPanelError().
   function togglePanel(windowId?: string): Promise<boolean> {
-    return enqueuePanelOp(async () => {
+    return panelAction(async () => {
       const wKey = resolveWindowKey(windowId);
       const existing = windowPanels.get(wKey);
-      const tabs = host.listTabs();
-      const alive = existing && (!existing.panelTabId || tabs.some((t) => t.id === existing.panelTabId));
-      if (existing && alive) {
-        if (existing.popped) {
-          const targetTab = resolveTargetTab(wKey);
-          if (targetTab) {
-            await openSplitPanelUnlocked(wKey, targetTab, sidebarSide());
-          } else {
-            await disposePanelEntry(existing);
-          }
+      if (panelStyle() === "dock") {
+        if (nativeDock) {
+          await closeDockUnlocked();
           return false;
         }
-        // If Boosts is parked in a split with a *different* tab in this window,
-        // move Boosts next to the currently active tab instead of silently closing
-        // the off-screen split!
-        const direct = host.activeTab();
-        const activeInWindow =
-          direct && (wKey === DEFAULT_WINDOW || direct.windowId === wKey)
-            ? direct
-            : resolveTargetTab(wKey);
-        if (
-          activeInWindow &&
-          isWebUrl(activeInWindow.url) &&
-          activeInWindow.id !== existing.targetTabId &&
-          activeInWindow.id !== existing.panelTabId
-        ) {
-          return openSplitPanelUnlocked(wKey, activeInWindow, sidebarSide());
+        if (existing && (await isEntryAlive(existing))) {
+          await disposePanelEntry(existing);
+          return false;
+        }
+        return openDockUnlocked();
+      }
+      if (existing && (await isEntryAlive(existing))) {
+        const targetTab = resolveTargetTab(wKey);
+        if (existing.popped) {
+          if (targetTab) await openSplitPanelUnlocked(wKey, targetTab, sidebarSide());
+          else await disposePanelEntry(existing);
+          return false;
+        }
+        // Parked beside a tab that is no longer showing: bring it here.
+        if (targetTab && targetTab.id !== existing.targetTabId) {
+          return openSplitPanelUnlocked(wKey, targetTab, sidebarSide());
         }
         await disposePanelEntry(existing);
         return false;
       }
-      if (existing && !alive) {
-        await disposePanelEntry(existing);
-      }
-      const targetTab = resolveTargetTab(windowId);
-      if (!targetTab) return false;
-      const targetKey = windowId && windowId.trim() ? windowId : windowKeyOf(targetTab);
-      return openSplitPanelUnlocked(targetKey, targetTab, sidebarSide());
+      return dockUnlocked(windowId);
     });
   }
 
   function isPopped(windowId?: string): boolean {
     if (windowId) return windowPanels.get(windowId)?.popped === true;
-    const activeKey = resolveWindowKey();
-    if (windowPanels.has(activeKey)) return windowPanels.get(activeKey)?.popped === true;
-    for (const entry of windowPanels.values()) {
-      if (entry.popped) return true;
-    }
-    return false;
+    const active = windowPanels.get(resolveWindowKey());
+    if (active) return active.popped;
+    return [...windowPanels.values()].some((entry) => entry.popped);
   }
 
   function isPanelOpen(windowId?: string): boolean {
-    if (windowId) return windowPanels.has(windowId);
-    const activeKey = resolveWindowKey();
-    if (windowPanels.has(activeKey)) return true;
-    return windowPanels.size > 0;
-  }
-
-  function popOut(windowId?: string): Promise<boolean> {
-    return enqueuePanelOp(async () => {
-      const targetTab = resolveTargetTab(windowId);
-      const wKey = windowId && windowId.trim() ? windowId : windowKeyOf(targetTab);
-      return openPopoutUnlocked(wKey, targetTab);
-    });
-  }
-
-  function closePopped(windowId?: string, mountId?: number): Promise<boolean> {
-    return closePanel(windowId, mountId);
-  }
-
-  function dockBack(windowId?: string): Promise<boolean> {
-    return enqueuePanelOp(async () => {
-      const targetTab = resolveTargetTab(windowId);
-      if (!targetTab) return false;
-      const wKey = windowId && windowId.trim() ? windowId : windowKeyOf(targetTab);
-      return openSplitPanelUnlocked(wKey, targetTab, sidebarSide());
-    });
+    return nativeDock !== null || (windowId ? windowPanels.has(windowId) : windowPanels.size > 0);
   }
 
   function syncWindowPanels(options?: { checkClosed?: boolean }): Promise<void> {
     const direct = host.activeTab();
     if (direct && isWebUrl(direct.url)) rememberWebTab(direct);
-    if (windowPanels.size === 0 && liveMounts.size === 0) return Promise.resolve();
-    const checkClosed = options?.checkClosed ?? false;
-    let missingTabId = false;
-    for (const entry of windowPanels.values()) {
-      if (!entry.panelTabId) {
-        missingTabId = true;
-        break;
-      }
-    }
-    if (!checkClosed && !missingTabId && liveMounts.size === windowPanels.size) {
-      return Promise.resolve();
-    }
-    const tabs = host.listTabs();
-    let needsCleanup = false;
-    for (const entry of windowPanels.values()) {
-      if (!entry.panelTabId) {
-        const found = tabs.find((t) => t.url.toLowerCase() === entry.pageUrl.toLowerCase());
-        if (found) entry.panelTabId = found.id;
-      } else if (!tabs.some((t) => t.id === entry.panelTabId)) {
-        needsCleanup = true;
-      }
-    }
-    if (!needsCleanup && liveMounts.size === windowPanels.size) return Promise.resolve();
+    if (windowPanels.size === 0) return Promise.resolve();
+    if (!options?.checkClosed && [...windowPanels.values()].every((entry) => entry.panelTabId)) return Promise.resolve();
     return enqueuePanelOp(async () => {
-      const freshTabs = host.listTabs();
       for (const entry of [...windowPanels.values()]) {
-        if (entry.panelTabId && !freshTabs.some((t) => t.id === entry.panelTabId)) {
-          await disposePanelEntry(entry);
-        }
+        if (!(await isEntryAlive(entry))) await disposePanelEntry(entry);
       }
-      const activeIds = new Set([...windowPanels.values()].map((e) => e.mountId));
-      for (const entry of [...liveMounts.values()]) {
-        if (!activeIds.has(entry.mountId)) {
-          await disposePanelEntry(entry);
+    });
+  }
+
+  // Panel tabs left over from an earlier run (Ardia restart, plugin reload)
+  // have no mount behind them, so they are closed rather than left blank.
+  function closeStaleTabs(): Promise<void> {
+    const isStale = (tab: TabLike) => BOOSTS_PANEL_PAGE.test(tab.url) && !tab.url.toLowerCase().includes(`-${sessionId}-`);
+    if (!host.listTabs().some(isStale)) return Promise.resolve();
+    return enqueuePanelOp(async () => {
+      for (const tab of host.listTabs().filter(isStale)) {
+        try {
+          await host.closeTab?.(tab.id);
+        } catch {
+          // Already closing.
         }
       }
     });
   }
+
   let reloadTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingWatchBoostId: string | null = null;
   let writing = false;
@@ -704,6 +917,9 @@ export function createEngine(host: Host) {
   const appliedChromeSites = new Set<string>();
   const registeredStyleMatches = new Map<string, string>();
   const appliedCss = new Map<string, string>();
+  const appliedBoosts = new Map<string, Boost>();
+  let zapLayerKey = "[]";
+  let zapLayerCount = 0;
   const appliedJs = new Map<string, string>();
 
   function defaultDir(): string {
@@ -754,12 +970,12 @@ export function createEngine(host: Host) {
         problems.push(`${folder}: no valid site pattern in boost.json — skipped.`);
         continue;
       }
-      diskSnapshot.set(folder, { json: jsonText, css, js });
-      next.push(boost);
       if (next.length >= LIMITS.MAX_BOOSTS) {
         problems.push(`Boost limit reached (${LIMITS.MAX_BOOSTS}); extra folders were skipped.`);
         break;
       }
+      diskSnapshot.set(folder, { json: jsonText, css, js });
+      next.push(boost);
     }
     next.sort((a, b) => a.name.localeCompare(b.name));
     boosts = next;
@@ -789,7 +1005,7 @@ export function createEngine(host: Host) {
     return null;
   }
 
-  type PickAppliedEvent = { mode: "zap" | "style" | "copy"; boostId: string };
+  type PickAppliedEvent = { mode: "zap" | "style" | "copy"; boostId: string; ruleIndex?: number };
   type TabChangeEvent = { kind: "active" | "updated"; tab?: { id?: string; windowId?: string } | null };
   const pickAppliedListeners = new Set<(event: PickAppliedEvent) => void>();
   const pickDoneListeners = new Set<() => void>();
@@ -864,6 +1080,15 @@ export function createEngine(host: Host) {
     }
   }
 
+  function onlyAddsZaps(boost: Boost): boolean {
+    const before = appliedBoosts.get(boost.id);
+    if (!before || pick?.mode !== "zap" || pick.boostId !== boost.id || !boost.enabled || settings.allOff) return false;
+    return (
+      changedFields(before, boost).every((field) => field === "zaps") &&
+      before.zaps.every((zap) => boost.zaps.some((entry) => sameValue(entry, zap)))
+    );
+  }
+
   function applyBoost(
     boost: Boost,
     source: "internal" | "external" = "internal",
@@ -872,6 +1097,16 @@ export function createEngine(host: Host) {
     const errors: string[] = [];
     const signature = signatureFor(boost);
     if (appliedSignatures.get(boost.id) === signature) return errors;
+    if (pick) {
+      // Registering anything reloads the picker's extension and cuts it off, so
+      // new zaps wait for the pick to end. Any other change ends the pick.
+      if (onlyAddsZaps(boost)) {
+        heldBoosts.add(boost.id);
+        sendZaps(boost.id);
+        return errors;
+      }
+      endPick();
+    }
     const active = boost.enabled && !settings.allOff;
     const nextCss = active ? generateCss(boost) : "";
     const nextJs = active ? generateJs(boost) : "";
@@ -948,6 +1183,8 @@ export function createEngine(host: Host) {
     if (scriptErrorsStart === 0) {
       appliedSignatures.set(boost.id, signature);
       appliedCss.set(boost.id, nextCss);
+      appliedBoosts.set(boost.id, boost);
+      syncZapLayer();
       appliedJs.set(boost.id, nextJs);
       if (source === "external") {
         const cssChanged = prevCss !== nextCss;
@@ -974,6 +1211,33 @@ export function createEngine(host: Host) {
     return errors;
   }
 
+  // Ardia takes at most 32 patterns a script, so a long list is split.
+  function syncZapLayer(): void {
+    const zapped = [...appliedBoosts.values()].filter((boost) => boost.enabled && !settings.allOff && boost.zaps.length > 0);
+    const matches = [...new Set(zapped.flatMap((boost) => boost.matches))].sort();
+    const key = JSON.stringify(matches);
+    if (key === zapLayerKey) return;
+    const count = Math.ceil(matches.length / MAX_SCRIPT_MATCHES);
+    try {
+      for (let index = 0; index < count; index++) {
+        host.registerScript({
+          id: `boosts-zap-layer-${index}`,
+          matches: matches.slice(index * MAX_SCRIPT_MATCHES, (index + 1) * MAX_SCRIPT_MATCHES),
+          excludeMatches: [],
+          code: ZAP_LAYER_CODE,
+          runAt: "document_start",
+          world: "ISOLATED",
+          allFrames: false,
+        });
+      }
+      for (let index = count; index < zapLayerCount; index++) host.unregisterScript(`boosts-zap-layer-${index}`);
+      zapLayerCount = count;
+      zapLayerKey = key;
+    } catch {
+      // Zaps still work on most sites; the next change tries again.
+    }
+  }
+
   function applyAll(source: "internal" | "external" = "internal"): string[] {
     const errors: string[] = [];
     const live = new Set<string>();
@@ -981,6 +1245,29 @@ export function createEngine(host: Host) {
       live.add(styleId(boost.id));
       live.add(scriptId(boost.id));
       errors.push(...applyBoost(boost, source));
+    }
+    // Forget boosts whose folders are gone, so they apply again if restored.
+    const removed = [...appliedSignatures.keys()].filter((id) => !get(id));
+    for (const id of removed) {
+      appliedSignatures.delete(id);
+      appliedCss.delete(id);
+      appliedBoosts.delete(id);
+      appliedJs.delete(id);
+      registeredStyleMatches.delete(id);
+      diskSnapshot.delete(id);
+    }
+    syncZapLayer();
+    for (const site of [...appliedChromeSites]) {
+      // A removed boost may have been the one tinting this site, so hand the
+      // site to another boost that tints it, or clear it.
+      const spec = fallbackSiteThemeSpec("", site);
+      if (spec && removed.length === 0) continue;
+      try {
+        host.applyForSite(site, spec);
+        if (!spec) appliedChromeSites.delete(site);
+      } catch {
+        // Tint cleanup is best-effort.
+      }
     }
     try {
       const registrations = host.listRegistrations();
@@ -1136,12 +1423,22 @@ export function createEngine(host: Host) {
     await syncSubWatches();
   }
 
-  async function syncBoostFiles(
-    boostId: string,
-  ): Promise<{ boost: Boost; changed: boolean; cssChanged: boolean; jsChanged: boolean } | null> {
+  interface SyncResult {
+    boost: Boost;
+    changed: boolean;
+    cssChanged: boolean;
+    jsChanged: boolean;
+    problem?: string;
+  }
+
+  function syncBoostFiles(boostId: string): Promise<SyncResult | null> {
+    return enqueueFileOp(() => syncBoostFilesUnlocked(boostId));
+  }
+
+  async function syncBoostFilesUnlocked(boostId: string): Promise<SyncResult | null> {
     const existing = get(boostId);
     if (!existing) {
-      await refresh();
+      await refreshUnlocked();
       const found = get(boostId);
       return found ? { boost: found, changed: true, cssChanged: true, jsChanged: false } : null;
     }
@@ -1152,21 +1449,22 @@ export function createEngine(host: Host) {
       readOptional(`${folder}/script.js`),
     ]);
     if (!jsonText) {
-      await refresh();
+      await refreshUnlocked();
       return null;
     }
+    const unchanged = { boost: existing, changed: false, cssChanged: false, jsChanged: false };
     const previous = diskSnapshot.get(boostId);
-    if (previous && previous.json === jsonText && previous.css === css && previous.js === js) {
-      return { boost: existing, changed: false, cssChanged: false, jsChanged: false };
-    }
+    if (previous && previous.json === jsonText && previous.css === css && previous.js === js) return unchanged;
     let parsed: unknown;
     try {
       parsed = JSON.parse(jsonText);
     } catch {
-      return { boost: existing, changed: false, cssChanged: false, jsChanged: false };
+      return { ...unchanged, problem: `${existing.name}: boost.json is not valid JSON. Fix the file, then try again.` };
     }
     const updated = sanitizeBoost(parsed, css, js, boostId);
-    if (!updated) return { boost: existing, changed: false, cssChanged: false, jsChanged: false };
+    if (!updated) {
+      return { ...unchanged, problem: `${existing.name}: boost.json has no valid site pattern. Fix the file, then try again.` };
+    }
     const changedFiles: ("boost.json" | "styles.css" | "script.js")[] = [];
     if (!previous || previous.json !== jsonText) changedFiles.push("boost.json");
     if (!previous || previous.css !== css) changedFiles.push("styles.css");
@@ -1174,26 +1472,32 @@ export function createEngine(host: Host) {
     const prevCss = appliedCss.get(boostId) ?? "";
     const prevJs = appliedJs.get(boostId) ?? "";
     diskSnapshot.set(boostId, { json: jsonText, css, js });
-    const index = boosts.findIndex((entry) => entry.id === boostId);
-    if (index >= 0) boosts[index] = updated;
-    else boosts.push(updated);
-    boosts.sort((a, b) => a.name.localeCompare(b.name));
+    storeBoost(updated);
     applyBoost(updated, "external", changedFiles);
     notifyBoostsChanged();
     const active = updated.enabled && !settings.allOff;
-    const nextCss = active ? generateCss(updated) : "";
-    const nextJs = active ? generateJs(updated) : "";
     return {
       boost: updated,
       changed: true,
-      cssChanged: prevCss !== nextCss,
-      jsChanged: prevJs !== nextJs,
+      cssChanged: prevCss !== (active ? generateCss(updated) : ""),
+      jsChanged: prevJs !== (active ? generateJs(updated) : ""),
     };
+  }
+
+  function storeBoost(boost: Boost): void {
+    const index = boosts.findIndex((entry) => entry.id === boost.id);
+    if (index >= 0) boosts[index] = boost;
+    else boosts.push(boost);
+    boosts.sort((a, b) => a.name.localeCompare(b.name));
   }
 
   async function init(): Promise<{ boosts: Boost[]; problems: string[] }> {
     const stored = await host.storageGet(SETTINGS_KEY);
-    settings = stored && typeof stored === "object" ? (stored as Settings) : {};
+    // Older versions also stored panel sizes, which Ardia now manages, and an
+    // earlier form of the panel setting.
+    const { sidebarWidth: _width, popGeom: _geom, panelStyle: _style, lastPlace: _place, ...current } = (stored && typeof stored === "object" ? stored : {}) as Settings &
+      Record<string, unknown>;
+    settings = current;
     dir = settings.dir && settings.dir.trim() ? settings.dir.trim().replace(/\/$/, "") : defaultDir();
     await host.mkdir(dir);
     await loadAll();
@@ -1210,10 +1514,15 @@ export function createEngine(host: Host) {
     }
     applyAll();
     await startWatching();
+    await closeStaleTabs();
     return { boosts: list(), problems: [...problems] };
   }
 
-  async function refresh(): Promise<Boost[]> {
+  function refresh(): Promise<Boost[]> {
+    return enqueueFileOp(refreshUnlocked);
+  }
+
+  async function refreshUnlocked(): Promise<Boost[]> {
     const before = JSON.stringify(boosts);
     await loadAll();
     applyAll("external");
@@ -1230,22 +1539,65 @@ export function createEngine(host: Host) {
     return boosts.find((boost) => boost.id === boostId) ?? null;
   }
 
-  async function upsert(boost: Boost): Promise<{ boost: Boost; errors: string[] }> {
+  // Saves a boost exactly as given. Use edit() to change one that exists.
+  function upsert(boost: Boost): Promise<{ boost: Boost; errors: string[] }> {
+    return enqueueFileOp(() => upsertUnlocked(boost));
+  }
+
+  async function upsertUnlocked(boost: Boost, record = true): Promise<{ boost: Boost; errors: string[] }> {
+    const before = get(boost.id);
     const clean = sanitizeBoost(boost, boost.css, boost.js, boost.id);
     if (!clean) throw new Error("Boost has no valid site pattern.");
     clean.updatedAt = Date.now();
     await saveBoost(clean);
-    const index = boosts.findIndex((entry) => entry.id === clean.id);
-    if (index >= 0) boosts[index] = clean;
-    else boosts.push(clean);
-    boosts.sort((a, b) => a.name.localeCompare(b.name));
+    storeBoost(clean);
+    if (record) recordChange({ boostId: clean.id, before, after: get(clean.id) });
     const errors = applyBoost(clean);
     void syncSubWatches();
     notifyBoostsChanged();
     return { boost: clean, errors };
   }
 
-  async function remove(boostId: string): Promise<void> {
+  // The latest version of a boost, including edits made to its files outside
+  // the panel. Throws rather than letting a save overwrite a file it can't read.
+  async function latestFromDisk(boostId: string): Promise<Boost> {
+    if (!get(boostId)) throw new Error("Boost not found.");
+    const synced = await syncBoostFilesUnlocked(boostId);
+    if (!synced) throw new Error("That boost no longer exists on disk.");
+    if (synced.problem) throw new Error(synced.problem);
+    return synced.boost;
+  }
+
+  // Changes an existing boost on top of whatever is on disk right now, so
+  // edits made in another editor survive even with live watch off.
+  function edit(
+    boostId: string,
+    change: Partial<Boost> | ((current: Boost) => Partial<Boost> | null),
+  ): Promise<{ boost: Boost; errors: string[] }> {
+    return enqueueFileOp(async () => {
+      const current = await latestFromDisk(boostId);
+      const patch = typeof change === "function" ? change(current) : change;
+      if (!patch) return { boost: current, errors: [] };
+      return upsertUnlocked({ ...current, ...patch, id: current.id });
+    });
+  }
+
+  function remove(boostId: string): Promise<void> {
+    return enqueueFileOp(async () => {
+      // Undo must bring back what is on disk, not an older copy. A boost whose
+      // files cannot be read is deleted without an undo step.
+      let before: Boost | null = null;
+      try {
+        before = await latestFromDisk(boostId);
+      } catch {
+        // Nothing trustworthy to restore.
+      }
+      await removeUnlocked(boostId, before ? { boostId, before, after: null } : null);
+    });
+  }
+
+  async function removeUnlocked(boostId: string, change: HistoryEntry | null): Promise<void> {
+    if (pick) endPick();
     const boost = get(boostId);
     host.unregisterStyle(styleId(boostId));
     registeredStyleMatches.delete(boostId);
@@ -1265,36 +1617,117 @@ export function createEngine(host: Host) {
     }
     appliedSignatures.delete(boostId);
     appliedCss.delete(boostId);
+    appliedBoosts.delete(boostId);
+    syncZapLayer();
     appliedJs.delete(boostId);
     diskSnapshot.delete(boostId);
     boosts = boosts.filter((entry) => entry.id !== boostId);
     void syncSubWatches();
     await host.remove(boostDir(boostId));
+    if (change) recordChange(change);
     notifyBoostsChanged();
   }
 
-  async function duplicate(boostId: string): Promise<Boost> {
-    const source = get(boostId);
-    if (!source) throw new Error("Boost not found.");
-    const taken = new Set(boosts.map((entry) => entry.id));
-    const copy: Boost = {
-      ...source,
-      id: makeBoostId(source.name, taken, Math.random().toString(36).slice(2, 6)),
-      name: `${source.name} copy`.slice(0, LIMITS.MAX_NAME_CHARS),
-      zaps: source.zaps.map((zap) => ({ ...zap })),
-      rules: source.rules.map((rule) => ({ ...rule, candidates: [...rule.candidates], declarations: [...rule.declarations] })),
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    };
-    const result = await upsert(copy);
-    return result.boost;
+  // ---------- undo and redo ----------
+
+  let undoStack: HistoryEntry[] = [];
+  let redoStack: HistoryEntry[] = [];
+
+  function recordChange(entry: HistoryEntry): void {
+    if (entry.before && entry.after && changedFields(entry.before, entry.after).length === 0) return;
+    undoStack = [...undoStack, entry].slice(-MAX_HISTORY);
+    redoStack = [];
+  }
+
+  function clearHistory(): void {
+    undoStack = [];
+    redoStack = [];
+  }
+
+  // Moves one boost from `from` to `to`, touching only the fields that change
+  // recorded. Returns false when those fields have since been edited elsewhere,
+  // so stepping through history never overwrites newer work.
+  async function applyStep(entry: HistoryEntry, from: Boost | null, to: Boost | null): Promise<boolean> {
+    const { boostId } = entry;
+    if (!from) {
+      if (!to || get(boostId) || (await host.exists(boostDir(boostId)))) return false;
+      await upsertUnlocked(to, false);
+      return true;
+    }
+    if (!get(boostId)) return false;
+    const current = await latestFromDisk(boostId);
+    if (!to) {
+      if (changedFields(from, current).length > 0) return false;
+      const own = ["boost.json", "styles.css", "script.js"];
+      const files = await host.readDir(boostDir(boostId));
+      if (files.some((file) => !file.name.startsWith(".") && !own.includes(file.name))) return false;
+      await removeUnlocked(boostId, null);
+      return true;
+    }
+    const fields = changedFields(from, to);
+    if (fields.some((field) => !sameValue(current[field], from[field]))) return false;
+    const patch = Object.fromEntries(fields.map((field) => [field, to[field]])) as Partial<Boost>;
+    await upsertUnlocked({ ...current, ...patch }, false);
+    return true;
+  }
+
+  function step(direction: "undo" | "redo"): Promise<HistoryStep | null> {
+    return enqueueFileOp(async () => {
+      const undoing = direction === "undo";
+      const entry = undoing ? undoStack.at(-1) : redoStack.at(-1);
+      if (!entry) return null;
+      const from = undoing ? entry.after : entry.before;
+      const to = undoing ? entry.before : entry.after;
+      const what = describeChange(entry);
+      const boostName = (to ?? from)?.name ?? "";
+      const saved = { undoStack, redoStack };
+      // Moved first, so panels redrawn by the change already show the new state.
+      if (undoing) {
+        undoStack = undoStack.slice(0, -1);
+        redoStack = [...redoStack, entry];
+      } else {
+        redoStack = redoStack.slice(0, -1);
+        undoStack = [...undoStack, entry];
+      }
+      let applied: boolean;
+      try {
+        applied = await applyStep(entry, from, to);
+      } catch (error) {
+        // Nothing was changed, so the step can be tried again.
+        ({ undoStack, redoStack } = saved);
+        throw error;
+      }
+      if (!applied) {
+        if (undoing) redoStack = saved.redoStack;
+        else undoStack = saved.undoStack;
+        throw new Error(`Could not ${direction} ${what} on ${boostName}: it was changed outside the panel since.`);
+      }
+      return {
+        boostId: entry.boostId,
+        boostName,
+        what,
+        exists: to !== null,
+        needsReload: (from?.js ?? "") !== (to?.js ?? ""),
+      };
+    });
+  }
+
+  function duplicate(boostId: string): Promise<Boost> {
+    return enqueueFileOp(async () => {
+      const source = await latestFromDisk(boostId);
+      const taken = new Set(boosts.map((entry) => entry.id));
+      const result = await upsertUnlocked({
+        ...source,
+        id: makeBoostId(source.name, taken, Math.random().toString(36).slice(2, 6)),
+        name: `${source.name} copy`.slice(0, LIMITS.MAX_NAME_CHARS),
+        createdAt: Date.now(),
+      });
+      return result.boost;
+    });
   }
 
   async function resetEdits(boostId: string): Promise<Boost> {
-    const source = get(boostId);
-    if (!source) throw new Error("Boost not found.");
-    const result = await upsert(resetBoostEdits(source));
-    return result.boost;
+    return (await edit(boostId, resetBoostEdits)).boost;
   }
 
   async function newBoostForUrl(url: string): Promise<Boost> {
@@ -1313,8 +1746,7 @@ export function createEngine(host: Host) {
   async function toggleForUrl(url: string): Promise<Boost> {
     const primary = primaryBoostForUrl(boosts, url);
     if (!primary) return newBoostForUrl(url);
-    const result = await upsert({ ...primary, enabled: !primary.enabled });
-    return result.boost;
+    return (await edit(primary.id, (current) => ({ enabled: !current.enabled }))).boost;
   }
 
   async function setAllOff(allOff: boolean): Promise<void> {
@@ -1324,45 +1756,22 @@ export function createEngine(host: Host) {
     notifyBoostsChanged();
   }
 
-  function sidebarWidth(): number {
-    const raw = settings.sidebarWidth;
-    if (typeof raw !== "number" || !Number.isFinite(raw)) return 340;
-    return Math.min(640, Math.max(280, Math.round(raw)));
-  }
-
-  async function setSidebarWidth(width: number): Promise<void> {
-    const clean = Math.min(640, Math.max(280, Math.round(Number.isFinite(width) ? width : 340)));
-    settings = { ...settings, sidebarWidth: clean };
-    await host.storageSet(SETTINGS_KEY, settings);
-  }
-
   function sidebarSide(): "left" | "right" {
     return settings.sidebarSide === "left" ? "left" : "right";
   }
 
-  async function setSidebarSide(side: "left" | "right", windowId?: string): Promise<void> {
-    const clean = side === "left" ? "left" : "right";
-    settings = { ...settings, sidebarSide: clean };
-    await host.storageSet(SETTINGS_KEY, settings);
-    const wKey = windowId && windowId.trim() ? windowId : resolveWindowKey();
-    const existing = windowPanels.get(wKey);
-    if (existing && !existing.popped && existing.side !== clean) {
-      const targetTab = host.listTabs().find((t) => t.id === existing.targetTabId) ?? resolveTargetTab(wKey);
-      if (targetTab) {
-        await enqueuePanelOp(() => openSplitPanelUnlocked(wKey, targetTab, clean));
-      }
-    }
-  }
-
-  async function setPopGeom(popGeom: { x: number; y: number; w: number; h: number }): Promise<void> {
-    const clean = {
-      x: Math.min(2400, Math.max(0, Math.round(Number.isFinite(popGeom.x) ? popGeom.x : 12))),
-      y: Math.min(1400, Math.max(0, Math.round(Number.isFinite(popGeom.y) ? popGeom.y : 12))),
-      w: Math.min(720, Math.max(300, Math.round(Number.isFinite(popGeom.w) ? popGeom.w : 384))),
-      h: Math.min(1000, Math.max(320, Math.round(Number.isFinite(popGeom.h) ? popGeom.h : 600))),
-    };
-    settings = { ...settings, popGeom: clean };
-    await host.storageSet(SETTINGS_KEY, settings);
+  // Returns false when an open panel could not be moved; the old side is kept.
+  function setSidebarSide(side: "left" | "right", windowId?: string): Promise<boolean> {
+    return panelAction(() =>
+      withSetting("sidebarSide", side, async () => {
+        if (nativeDock && !(await mountDockUnlocked(side))) return false;
+        const wKey = resolveWindowKey(windowId);
+        const existing = windowPanels.get(wKey);
+        if (!existing || existing.popped || existing.side === side) return true;
+        const targetTab = host.listTabs().find((t) => t.id === existing.targetTabId) ?? resolveTargetTab(wKey);
+        return !targetTab || openSplitPanelUnlocked(wKey, targetTab, side);
+      }),
+    );
   }
 
   async function setWatchMode(watchMode: boolean): Promise<void> {
@@ -1390,7 +1799,11 @@ export function createEngine(host: Host) {
     void syncSubWatches();
   }
 
-  async function setDir(nextDir: string): Promise<void> {
+  function setDir(nextDir: string): Promise<void> {
+    return enqueueFileOp(() => setDirUnlocked(nextDir));
+  }
+
+  async function setDirUnlocked(nextDir: string): Promise<void> {
     const clean = nextDir.trim().replace(/\/$/, "");
     if (!clean) throw new Error("Folder path is empty.");
     await host.mkdir(clean);
@@ -1399,10 +1812,11 @@ export function createEngine(host: Host) {
     await host.storageSet(SETTINGS_KEY, settings);
     dir = clean;
     diskSnapshot.clear();
+    clearHistory();
     appliedSignatures.clear();
-    appliedChromeSites.clear();
     registeredStyleMatches.clear();
     appliedCss.clear();
+    appliedBoosts.clear();
     appliedJs.clear();
     await loadAll();
     applyAll();
@@ -1410,16 +1824,21 @@ export function createEngine(host: Host) {
     notifyBoostsChanged();
   }
 
-  async function resetDir(): Promise<void> {
+  function resetDir(): Promise<void> {
+    return enqueueFileOp(resetDirUnlocked);
+  }
+
+  async function resetDirUnlocked(): Promise<void> {
     settings = { ...settings, dir: undefined };
     await host.storageSet(SETTINGS_KEY, settings);
     dir = defaultDir();
     await host.mkdir(dir);
     diskSnapshot.clear();
+    clearHistory();
     appliedSignatures.clear();
-    appliedChromeSites.clear();
     registeredStyleMatches.clear();
     appliedCss.clear();
+    appliedBoosts.clear();
     appliedJs.clear();
     await loadAll();
     applyAll();
@@ -1428,42 +1847,105 @@ export function createEngine(host: Host) {
   }
 
   async function addZap(boostId: string, zap: Zap): Promise<Boost> {
-    const boost = get(boostId);
-    if (!boost) throw new Error("Boost not found.");
     if (!validSelector(zap.selector)) throw new Error("That element cannot be zapped.");
-    const exists = boost.zaps.some(
-      (entry) => entry.selector === zap.selector && entry.relatedSelector === zap.relatedSelector,
-    );
-    if (exists) return boost;
-    const result = await upsert({ ...boost, zaps: [...boost.zaps, zap].slice(0, LIMITS.MAX_ZAPS) });
+    const result = await edit(boostId, (current) => {
+      const exists = current.zaps.some(
+        (entry) => entry.selector === zap.selector && entry.relatedSelector === zap.relatedSelector,
+      );
+      if (exists) return null;
+      if (current.zaps.length >= LIMITS.MAX_ZAPS) throw new Error(`A boost can hold ${LIMITS.MAX_ZAPS} zaps. Restore one first.`);
+      return { zaps: [...current.zaps, zap] };
+    });
     return result.boost;
   }
 
-  async function addRule(boostId: string, rule: Rule): Promise<{ boost: Boost; index: number }> {
+  // Tells the picker which elements to hide while the boost's style waits.
+  function sendZaps(boostId: string): void {
+    if (pick?.mode !== "zap" || pick.boostId !== boostId) return;
     const boost = get(boostId);
-    if (!boost) throw new Error("Boost not found.");
-    const existing = boost.rules.findIndex((entry) => entry.selector === rule.selector);
-    if (existing >= 0) return { boost, index: existing };
-    const result = await upsert({ ...boost, rules: [...boost.rules, rule].slice(0, LIMITS.MAX_RULES) });
-    return { boost: result.boost, index: result.boost.rules.length - 1 };
+    if (boost) host.broadcast(TOPIC_PICK_APPLIED, { mode: "zap", boostId, selectors: boost.zaps.map(zapSelector) });
   }
 
-  // The pending pick lives in the engine so picks started from the panel
-  // and picks started from commands take the same path. (Previously only
-  // the command path armed the handler, so panel picks were dropped.)
-  let pick: { boostId: string; mode: "zap" | "style" | "copy"; at: number } | null = null;
+  // Adds a rule, or fills in the one that already covers the selector. Styles
+  // the user set there win over captured ones.
+  async function addRule(boostId: string, rule: Rule): Promise<{ boost: Boost; index: number }> {
+    const { boost } = await edit(boostId, (current) => {
+      const existing = current.rules.find((entry) => entry.selector === rule.selector);
+      if (existing) {
+        if (rule.declarations.length === 0) return null;
+        const declarations = existing.declarations.reduce(upsertDeclaration, rule.declarations);
+        return { rules: current.rules.map((entry) => (entry === existing ? { ...entry, declarations } : entry)) };
+      }
+      if (current.rules.length >= LIMITS.MAX_RULES) throw new Error(`A boost can hold ${LIMITS.MAX_RULES} rules. Delete one first.`);
+      return { rules: [...current.rules, rule] };
+    });
+    return { boost, index: boost.rules.findIndex((entry) => entry.selector === rule.selector) };
+  }
+
+  // The pending pick lives in the engine so picks started from the panel and
+  // from commands take the same path.
+  interface PendingPick {
+    boostId: string;
+    mode: "zap" | "style" | "copy";
+    at: number;
+    windowId?: string;
+  }
+  let pick: PendingPick | null = null;
   let pickerRegistered = false;
   let pickExpireTimer: ReturnType<typeof setTimeout> | null = null;
+  let pickReadyTimer: ReturnType<typeof setTimeout> | null = null;
+  const heldBoosts = new Set<string>();
 
-  function pendingPick(): { boostId: string; mode: "zap" | "style" | "copy"; at: number } | null {
-    if (pick && Date.now() - pick.at > 180000) {
-      stopPick();
-    }
-    return pick;
+  // Resolves once Ardia has loaded what is registered now, or after a limit.
+  function scriptsReady(): Promise<void> {
+    if (!host.onScriptsReady) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        off?.();
+        resolve();
+      };
+      const timer = setTimeout(done, SCRIPTS_READY_MS);
+      const off = host.onScriptsReady?.(done);
+    });
   }
 
-  function clearPick(): void {
-    pick = null;
+  function clearReadyTimer(): void {
+    if (pickReadyTimer) clearTimeout(pickReadyTimer);
+    pickReadyTimer = null;
+  }
+
+  // Reloads the tab once more if the picker did not load, then gives up aloud.
+  function awaitPicker(current: PendingPick, tabId: string, site: string, retry: boolean): void {
+    clearReadyTimer();
+    pickReadyTimer = setTimeout(() => {
+      pickReadyTimer = null;
+      if (pick !== current) return;
+      if (retry) {
+        awaitPicker(current, tabId, site, false);
+        void host.reloadTab(tabId).catch(() => {});
+        return;
+      }
+      endPick();
+      void host.notify("Boosts", `The element picker did not load on ${site}. Reload the page, then try again.`).catch(() => {});
+    }, PICKER_READY_MS);
+  }
+
+  function pickerReady(): void {
+    if (!pendingPick()) return;
+    clearReadyTimer();
+    host.broadcast(TOPIC_PICK_START, { mode: pick?.mode });
+    if (pick) sendZaps(pick.boostId);
+  }
+
+  function endPick(): void {
+    stopPick();
+    notifyPickDone();
+  }
+
+  function pendingPick(): PendingPick | null {
+    if (pick && Date.now() - pick.at > PICK_TIMEOUT_MS) stopPick();
+    return pick;
   }
 
   async function startPick(
@@ -1475,11 +1957,19 @@ export function createEngine(host: Host) {
     if (!boost) throw new Error("Boost not found.");
     const tab = resolveTargetTab(windowId);
     if (!tab || !isWebUrl(tab.url)) throw new Error("Open the website in the active tab first.");
-    pick = { boostId, mode, at: Date.now() };
-    const matches = boost.matches.length > 0 ? [...boost.matches] : [patternForHost(hostOf(tab.url), true)];
+    if (boostsForUrl([boost], tab.url).length === 0) {
+      throw new Error(`${boost.name} does not run on ${hostOf(tab.url)}. Open one of its pages first.`);
+    }
+    if (settings.allOff) throw new Error("All boosts are off. Turn them on first.");
+    if (!boost.enabled) throw new Error(`${boost.name} is off. Turn it on first.`);
+    stopPick();
+    const current: PendingPick = { boostId, mode, at: Date.now(), windowId: windowId ?? tab.windowId };
+    const started = { tabId: tab.id, host: hostOf(tab.url) };
+    pick = current;
+    const ready = scriptsReady();
     host.registerScript({
       id: PICKER_ID,
-      matches,
+      matches: [...boost.matches],
       excludeMatches: [],
       code: PICKER_CODE,
       runAt: "document_idle",
@@ -1490,16 +1980,18 @@ export function createEngine(host: Host) {
     if (pickExpireTimer) clearTimeout(pickExpireTimer);
     pickExpireTimer = setTimeout(() => {
       pickExpireTimer = null;
-      if (pick && Date.now() - pick.at >= 180000) stopPick();
-    }, 180000);
-    host.broadcast(TOPIC_PICK_START, { mode });
+      endPick();
+    }, PICK_TIMEOUT_MS);
+    await ready;
+    if (pick !== current) return started;
+    awaitPicker(current, tab.id, started.host, true);
     try {
       await host.reloadTab(tab.id);
     } catch (error) {
       stopPick();
       throw error;
     }
-    return { tabId: tab.id, host: hostOf(tab.url) };
+    return started;
   }
 
   function stopPick(): void {
@@ -1508,12 +2000,25 @@ export function createEngine(host: Host) {
       clearTimeout(pickExpireTimer);
       pickExpireTimer = null;
     }
-    if (!pickerRegistered) return;
-    pickerRegistered = false;
-    try {
-      host.unregisterScript(PICKER_ID);
-    } catch {
-      // Picker may already be gone.
+    clearReadyTimer();
+    if (pickerRegistered) {
+      pickerRegistered = false;
+      try {
+        host.broadcast(TOPIC_PICK_STOP, {});
+      } catch {
+        // The picker also stops by itself once its extension reloads.
+      }
+      try {
+        host.unregisterScript(PICKER_ID);
+      } catch {
+        // Picker may already be gone.
+      }
+    }
+    const held = [...heldBoosts];
+    heldBoosts.clear();
+    for (const id of held) {
+      const boost = get(id);
+      if (boost) applyBoost(boost);
     }
   }
 
@@ -1525,13 +2030,15 @@ export function createEngine(host: Host) {
   ): Promise<{ boost: Boost; tabs: number; cssChanged: boolean; jsChanged: boolean }> {
     const synced = await syncBoostFiles(boostId);
     if (!synced) throw new Error("That boost no longer exists on disk.");
+    if (synced.problem) throw new Error(synced.problem);
     const tabs = options.reloadTabs === false ? 0 : await reloadMatching(synced.boost);
     return { boost: synced.boost, tabs, cssChanged: synced.cssChanged, jsChanged: synced.jsChanged };
   }
 
-  async function syncBoost(boostId: string): Promise<{ boost: Boost; changed: boolean; cssChanged: boolean; jsChanged: boolean }> {
+  async function syncBoost(boostId: string): Promise<SyncResult> {
     const synced = await syncBoostFiles(boostId);
     if (!synced) throw new Error("That boost no longer exists on disk.");
+    if (synced.problem) throw new Error(synced.problem);
     return synced;
   }
 
@@ -1572,17 +2079,21 @@ export function createEngine(host: Host) {
     list,
     get,
     upsert,
+    edit,
     remove,
     duplicate,
     resetEdits,
     newBoostForUrl,
     toggleForUrl,
     setAllOff,
-    sidebarWidth,
-    setSidebarWidth,
     sidebarSide,
     setSidebarSide,
-    setPopGeom,
+    panelStyle,
+    setPanelStyle,
+    undo: () => step("undo"),
+    redo: () => step("redo"),
+    canUndo: () => undoStack.length > 0,
+    canRedo: () => redoStack.length > 0,
     watchMode: isWatchMode,
     setWatchMode,
     setWatchedBoost,
@@ -1593,8 +2104,10 @@ export function createEngine(host: Host) {
     addRule,
     startPick,
     stopPick,
+    endPick,
+    pickerReady,
+    sendZaps,
     pendingPick,
-    clearPick,
     onPickApplied,
     notifyPickApplied,
     onPickDone,
@@ -1606,19 +2119,21 @@ export function createEngine(host: Host) {
     reloadBoost,
     syncBoost,
     ensureBoostFile,
-    isMountLive: (mountId: number) => liveMounts.has(mountId),
+    isMountLive: (mountId: number) =>
+      liveMounts.has(mountId) || openingMounts.has(mountId) || nativeDock?.mountId === mountId,
     openPanel,
     closePanel,
     togglePanel,
     syncWindowPanels,
+    closeStaleTabs,
+    lastPanelError: () => panelError,
     resolveTargetTab,
+    commandTarget,
     openWindowIds: () => [...windowPanels.keys()],
     popOut,
     dockBack,
-    closePopped,
     isPopped,
     panelOpen: isPanelOpen,
-    panelOpens: () => panelOpens,
     dir: () => dir,
     defaultDir,
     settings: () => ({ ...settings }),

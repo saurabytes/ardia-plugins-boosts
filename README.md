@@ -13,7 +13,7 @@ with its own README, tests, and install steps.
 
 | Plugin | What it does |
 | --- | --- |
-| [Boosts](plugins/boosts/) | Arc-style per-site customization: CSS overrides, zaps, rules, tints, fonts — stored as plain files you can keep in git. Panel docks or pops out as a floating, draggable card. |
+| [Boosts](plugins/boosts/) | Arc-style per-site customization: CSS overrides, zaps, rules, tints, fonts — stored as plain files you can keep in git. The panel opens beside the page, in its own window, or in Ardia's dock. |
 
 ## Install
 
@@ -25,7 +25,9 @@ Ardia Settings › Plugins. Ardia hot-reloads plugins on file changes.
 - Pure logic lives in `src/*.ts` modules with no host imports; host adapters
   bind them to Ardia's `ardia/*` modules.
 - Tests: `node --test test/*.test.ts` (Node 24 type-stripping).
-- Bundle check: `bun build src/main.ts src/panel.tsx --external 'ardia/*'`.
+- Bundle check: `bun build src/main.ts src/panel.tsx --external 'ardia/*' --outdir /tmp/boosts-build`.
+  The tests do not compile `panel.tsx`, so run both.
+- Manifest check: `ardia plugins check .`
 
 ## Deploy plugins locally (copy mode)
 

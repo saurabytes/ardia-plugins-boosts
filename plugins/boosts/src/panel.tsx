@@ -1,6 +1,6 @@
 // Boosts panel: site card, boost library, and the CSS-first editor.
-// Renders per-window in a native Ardia split pane (ardia://plugin/boosts/panel-N),
-// in a popped-out standalone window, or in the page menu popover — never wrapping
+// Renders per-window in a native Ardia split pane (ardia://plugin/boosts/panel-…),
+// in a popped-out standalone window, in Ardia's dock, or in the page menu popover — never wrapping
 // <NativeSlot /> so hovering or updating panel state never touches the webpage.
 
 import type { ViewContext } from "ardia/ui";
@@ -9,7 +9,6 @@ import { readText, writeText } from "ardia/clipboard";
 import {
   CSS_PRESETS,
   FONTS,
-  LIMITS,
   TINTS,
   applyPreset,
   boostsForUrl,
@@ -29,19 +28,30 @@ import {
   type Boost,
   type Rule,
   type TextCase,
+  type Zap,
 } from "./boosts.ts";
 import { engine, realHost } from "./instance.ts";
 
 type TabLike = { id: string; windowId?: string; url: string; title: string; favicon?: string | null; loading?: boolean; active?: boolean; lastActiveAt?: number };
+type PanelProps = { mode?: "split" | "dock" | "popout" | "page"; windowId?: string; mountId?: number };
+type BoostChange = Partial<Boost> | ((current: Boost) => Partial<Boost> | null);
 type Status = { text: string; kind: "ok" | "error" | "info" };
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function sameZap(a: Zap, b: Zap): boolean {
+  return a.selector === b.selector && a.relatedSelector === b.relatedSelector;
+}
+
 function shortText(value: string, max: number): string {
   return value.length > max ? `${value.slice(0, max - 1)}…` : value;
 }
+
+// The page-menu popover and the static panel page have no mount id to check
+// for liveness, so a new view takes over from the previous one of its kind.
+const unmountedViewCleanup = new Map<string, () => void>();
 
 // ---------- primitives ----------
 
@@ -52,7 +62,11 @@ function Btn(props: {
   danger?: boolean;
   active?: boolean;
   quiet?: boolean;
+  disabled?: boolean;
 }) {
+  if (props.disabled) {
+    return <div class="px-2.5 py-1 rounded-lg border border-transparent text-xs font-medium whitespace-nowrap text-muted opacity-40">{props.label}</div>;
+  }
   const base = "px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer whitespace-nowrap";
   const tone = props.primary || props.active
     ? "bg-accent text-accent-foreground border-accent"
@@ -99,12 +113,12 @@ function Segmented(props: { options: { value: string; label: string }[]; value: 
       {props.options.map((option) => (
         <div
           key={option.value}
-          class={`flex-1 text-center px-2 py-1 rounded-md text-xs cursor-pointer whitespace-nowrap ${
+          class={`flex-1 flex flex-row justify-center px-2 py-1 rounded-md text-xs cursor-pointer whitespace-nowrap ${
             props.value === option.value ? "bg-accent text-accent-foreground font-medium" : "text-muted hover:text-foreground"
           }`}
           onClick={() => props.onPick(option.value)}
         >
-          {option.label}
+          <div class="whitespace-nowrap">{option.label}</div>
         </div>
       ))}
     </div>
@@ -114,7 +128,9 @@ function Segmented(props: { options: { value: string; label: string }[]; value: 
 function StepperRow(props: { label: string; display: string; onMinus: () => void; onPlus: () => void }) {
   return (
     <div class="flex flex-row items-center gap-2 py-0.5">
-      <div class="text-xs text-foreground flex-1">{props.label}</div>
+      <div class="flex-1 min-w-0">
+        <div class="text-xs text-foreground truncate">{props.label}</div>
+      </div>
       <div class="flex flex-row items-center rounded-lg border border-border bg-background">
         <div class="px-2.5 py-1 text-xs cursor-pointer text-muted hover:text-foreground" onClick={props.onMinus}>
           −
@@ -174,16 +190,17 @@ function Disclosure(props: { title: string; hint?: string; open: boolean; onTogg
 
 // ---------- panel ----------
 
-export default function BoostsPanel(
-  props: { mode?: "split" | "dock" | "popout" | "page"; windowId?: string; mountId?: number },
-  cx: ViewContext<{ mode?: "split" | "dock" | "popout" | "page"; windowId?: string; mountId?: number }>,
-) {
+export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProps>) {
   const mode = props.mode ?? "split";
   const windowId = typeof props.windowId === "string" && props.windowId ? props.windowId : undefined;
-  const isSide = mode === "split" || mode === "dock";
+  // The dock is shared by all windows, so it has no windowId and follows the
+  // active one.
+  const isDock = mode === "dock";
+  const isSide = mode === "split" || isDock;
   const isPopout = mode === "popout";
   const mountId = typeof props.mountId === "number" ? props.mountId : undefined;
-  const watchKey = windowId ?? (isPopout ? "popout" : isSide ? "dock" : "page");
+  const isLive = () => mountId === undefined || engine.isMountLive(mountId);
+  const watchKey = windowId ?? mode;
   const [dismissed, setDismissed] = cx.useState<boolean>(false);
   const [boosts, setBoosts] = cx.useState<Boost[]>(() => engine.list());
   const boostsRef = cx.useRef<Boost[]>(boosts);
@@ -265,6 +282,7 @@ export default function BoostsPanel(
   const [editorOpen, setEditorOpen] = cx.useState<boolean>(false);
   const [openSection, setOpenSection] = cx.useState<"color" | "type" | "zap" | "rules" | "css" | "js" | "none">("color");
   const [sidebarSide, setSidebarSideState] = cx.useState<"left" | "right">(() => engine.sidebarSide());
+  const [, setPanelStyleState] = cx.useState<"dock" | "split">(() => engine.panelStyle());
   const wired = cx.useRef<boolean>(false);
   const wiringGen = cx.useRef<number>(0);
   const statusTimer = cx.useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -286,7 +304,7 @@ export default function BoostsPanel(
   const allOff = engine.settings().allOff === true;
   const onCount = boosts.filter((boost) => boost.enabled).length;
   watchedIdRef.current = activeWatchBoost?.id ?? null;
-  if (isSide || isPopout) {
+  if ((isSide || isPopout) && isLive()) {
     engine.setWatchedBoost(!dismissed && watchMode ? watchedIdRef.current : null, watchKey);
   }
 
@@ -321,7 +339,7 @@ export default function BoostsPanel(
     statusTimer.current = setTimeout(() => {
       statusTimer.current = null;
       if (gen !== wiringGen.current) return;
-      if (mountId !== undefined && !engine.isMountLive(mountId)) {
+      if (!isLive()) {
         cleanupTimers();
         return;
       }
@@ -364,29 +382,80 @@ export default function BoostsPanel(
     }
   };
 
-  const commit = async (boost: Boost, success?: string) => {
+  // Every change is applied to the boost's current files, not to the copy this
+  // panel last drew, so edits made in another editor are kept.
+  const commit = async (boostId: string, change: BoostChange, success?: string | ((boost: Boost) => string)) => {
     try {
-      const result = await engine.upsert(boost);
+      const result = await engine.edit(boostId, change);
       refreshList(engine.list());
       selectedRef.current = result.boost.id;
       setSelectedId(result.boost.id);
       syncDraftsKeepRule(result.boost);
       if (result.errors.length > 0) say(result.errors[0], "error");
-      else if (success) say(success);
+      else if (success) say(typeof success === "string" ? success : success(result.boost));
     } catch (error) {
       say(errorText(error), "error");
     }
   };
 
-  const update = (patch: Partial<Boost>, success?: string) => {
-    if (!selected) return;
-    void commit({ ...selected, ...patch }, success);
+  const update = (change: BoostChange, success?: string | ((boost: Boost) => string)) => {
+    if (selected) void commit(selected.id, change, success);
   };
 
-  const updateRule = (index: number, rule: Rule, success?: string) => {
+  const toggleEnabled = (boost: Boost) =>
+    void commit(
+      boost.id,
+      (current) => ({ enabled: !current.enabled }),
+      (next) => (next.enabled ? `${next.name} is on.` : `${next.name} is off.`),
+    );
+
+  // Rules can move when boost.json is edited by hand, so match on the selector.
+  const ruleIndex = (current: Boost, target: Rule) => {
+    if (current.rules[selectedRule]?.selector === target.selector) return selectedRule;
+    const index = current.rules.findIndex((entry) => entry.selector === target.selector);
+    if (index < 0) throw new Error("That rule is no longer in boost.json.");
+    return index;
+  };
+
+  const updateRule = (target: Rule, change: (rule: Rule) => Rule) =>
+    update((current) => {
+      const index = ruleIndex(current, target);
+      return { rules: current.rules.map((entry, i) => (i === index ? change(entry) : entry)) };
+    });
+
+  // Pasting replaces the whole file, so never do it over an edit this panel
+  // has not shown yet.
+  const pasteFile = async (field: "css" | "js", success: string) => {
     if (!selected) return;
-    const rules = selected.rules.map((entry, i) => (i === index ? rule : entry));
-    void commit({ ...selected, rules }, success);
+    const shown = selected;
+    try {
+      const text = await readText();
+      if (!text) {
+        say("Clipboard is empty.", "error");
+        return;
+      }
+      const { boost: latest } = await engine.syncBoost(shown.id);
+      if (latest[field] !== shown[field]) {
+        refreshList(engine.list());
+        say(`${field === "css" ? "styles.css" : "script.js"} was edited outside the panel, so it was loaded instead. Paste again to replace it.`, "info");
+        return;
+      }
+      await commit(shown.id, { [field]: text }, success);
+    } catch (error) {
+      say(errorText(error), "error");
+    }
+  };
+
+  // Runs a panel move and says why when Ardia refuses it.
+  const runPanelAction = async (action: () => Promise<boolean>): Promise<boolean> => {
+    let ok = false;
+    try {
+      ok = await action();
+      if (!ok) say(engine.lastPanelError() || "Ardia could not move the Boosts panel.", "error");
+    } catch (error) {
+      say(errorText(error), "error");
+    }
+    return ok;
   };
 
   const announceLiveUpdate = () => {
@@ -411,10 +480,14 @@ export default function BoostsPanel(
     wired.current = true;
     wiringGen.current += 1;
     const gen = wiringGen.current;
+    if (mountId === undefined) {
+      unmountedViewCleanup.get(mode)?.();
+      unmountedViewCleanup.set(mode, cleanupTimers);
+    }
     tabEventOffRef.current?.();
     tabEventOffRef.current = engine.onTabEvent((event) => {
       if (gen !== wiringGen.current) return;
-      if (mountId !== undefined && !engine.isMountLive(mountId)) {
+      if (!isLive()) {
         cleanupTimers();
         return;
       }
@@ -434,9 +507,9 @@ export default function BoostsPanel(
         if (primary && primary.id !== selectedRef.current) selectBoost(primary);
       }
     });
-    const handlePickApplied = (payload: { mode?: string; boostId?: string }) => {
+    const handlePickApplied = (payload: { mode?: string; boostId?: string; ruleIndex?: number }) => {
       if (gen !== wiringGen.current) return;
-      if (mountId !== undefined && !engine.isMountLive(mountId)) {
+      if (!isLive()) {
         cleanupTimers();
         return;
       }
@@ -450,10 +523,10 @@ export default function BoostsPanel(
       if (boost) syncDraftsKeepRule(boost);
       if (payload.mode === "style" || payload.mode === "copy") {
         setPicking(null);
-        if (boost && boost.rules.length > 0) setSelectedRule(boost.rules.length - 1);
+        setSelectedRule(payload.ruleIndex ?? -1);
         setEditorOpen(true);
         setOpenSection("rules");
-        say(payload.mode === "copy" ? "Styles copied into a new rule — tweak the declarations to override." : "Rule added — add declarations below to style it.");
+        say(payload.mode === "copy" ? "Styles copied into its CSS rule — tweak the declarations to override." : "Rule added — add declarations below to style it.");
       } else {
         setEditorOpen(true);
         setOpenSection("zap");
@@ -465,7 +538,7 @@ export default function BoostsPanel(
     pickDoneOffRef.current?.();
     pickDoneOffRef.current = engine.onPickDone(() => {
       if (gen !== wiringGen.current) return;
-      if (mountId !== undefined && !engine.isMountLive(mountId)) {
+      if (!isLive()) {
         cleanupTimers();
         return;
       }
@@ -475,7 +548,7 @@ export default function BoostsPanel(
     boostsChangedOffRef.current?.();
     boostsChangedOffRef.current = engine.onBoostsChanged(() => {
       if (gen !== wiringGen.current) return;
-      if (mountId !== undefined && !engine.isMountLive(mountId)) {
+      if (!isLive()) {
         cleanupTimers();
         return;
       }
@@ -486,7 +559,7 @@ export default function BoostsPanel(
       announceLiveUpdate();
     });
   };
-  if (!dismissed && (mountId === undefined || engine.isMountLive(mountId))) ensureWired();
+  if (!dismissed && isLive()) ensureWired();
 
   const beginPick = async (mode: "zap" | "style" | "copy", target?: Boost | null) => {
     const boost = target ?? selected;
@@ -515,8 +588,13 @@ export default function BoostsPanel(
       say("Declarations look like: background-color: #111 !important", "error");
       return;
     }
-    updateRule(selectedRule, { ...rule, declarations: upsertDeclaration(rule.declarations, declaration) });
+    updateRule(rule, (current) => ({ ...current, declarations: upsertDeclaration(current.declarations, declaration) }));
     setDeclDraft("");
+  };
+
+  const addDeclarations = (declarations: string[]) => {
+    if (!rule) return;
+    updateRule(rule, (current) => ({ ...current, declarations: declarations.reduce(upsertDeclaration, current.declarations) }));
   };
 
   const boostBadges = (boost: Boost): string[] => [
@@ -526,11 +604,51 @@ export default function BoostsPanel(
     ...(boost.rules.length > 0 ? [`${boost.rules.length} rule${boost.rules.length === 1 ? "" : "s"}`] : []),
   ];
 
-  const closeThisPanel = () => {
-    cleanupTimers();
+  const closeThisPanel = async () => {
     setDismissed(true);
-    void (isPopout ? engine.closePopped(windowId, mountId) : engine.closePanel(windowId, mountId));
+    if (await runPanelAction(() => engine.closePanel(windowId, mountId))) cleanupTimers();
+    else setDismissed(false);
   };
+
+  const stepHistory = async (direction: "undo" | "redo") => {
+    try {
+      const done = await engine[direction]();
+      refreshList(engine.list());
+      if (!done) {
+        say(`Nothing to ${direction}.`, "info");
+        return;
+      }
+      const boost = done.exists ? engine.get(done.boostId) : null;
+      if (boost) selectBoost(boost);
+      say(`${direction === "undo" ? "Undid" : "Redid"} ${done.what} on ${done.boostName}.${done.needsReload ? " Reload the tab to run the script." : ""}`);
+    } catch (error) {
+      refreshList(engine.list());
+      say(errorText(error), "error");
+    }
+  };
+
+  const placeControls = (
+    <div class="flex flex-row items-center shrink-0">
+      {isPopout ? (
+        <Btn label="Dock" quiet onClick={() => void runPanelAction(() => engine.dockBack(windowId))} />
+      ) : null}
+      {isSide ? (
+        <Btn
+          label={sidebarSide === "right" ? "Left" : "Right"}
+          quiet
+          onClick={() => {
+            const next = sidebarSide === "right" ? "left" : "right";
+            setSidebarSideState(next);
+            void runPanelAction(() => engine.setSidebarSide(next, windowId)).then((ok) => {
+              if (!ok) setSidebarSideState(sidebarSide);
+            });
+          }}
+        />
+      ) : null}
+      {isSide ? <Btn label="Pop out" quiet onClick={() => void runPanelAction(() => engine.popOut(windowId))} /> : null}
+      {isSide || isPopout ? <Btn label="Close" quiet onClick={() => void closeThisPanel()} /> : null}
+    </div>
+  );
 
   const header = (
     <div class="shrink-0 bg-surface border-b border-border">
@@ -550,27 +668,17 @@ export default function BoostsPanel(
                 void engine.setAllOff(!allOff).then(() => {
                   refreshList(engine.list());
                   say(allOff ? "Boosts are back on." : "All Boosts are off. Nothing is injected.");
-                });
+                }).catch((error) => say(errorText(error), "error"));
               }}
             />
           </div>
-          {isPopout ? (
-            <Btn label="Dock" quiet onClick={() => void engine.dockBack(windowId)} />
-          ) : isSide ? (
-            <div class="flex flex-row items-center gap-1 shrink-0">
-              <Btn
-                label={sidebarSide === "right" ? "Left" : "Right"}
-                quiet
-                onClick={() => {
-                  const next = sidebarSide === "right" ? "left" : "right";
-                  setSidebarSideState(next);
-                  void engine.setSidebarSide(next, windowId);
-                }}
-              />
-              <Btn label="Pop out" quiet onClick={() => void engine.popOut(windowId)} />
-            </div>
-          ) : null}
-          {isSide || isPopout ? <Btn label="Close" quiet onClick={closeThisPanel} /> : null}
+        </div>
+        <div class="flex flex-row flex-wrap items-center justify-between">
+          <div class="flex flex-row items-center shrink-0">
+            <Btn label="Undo" quiet disabled={!engine.canUndo()} onClick={() => void stepHistory("undo")} />
+            <Btn label="Redo" quiet disabled={!engine.canRedo()} onClick={() => void stepHistory("redo")} />
+          </div>
+          {placeControls}
         </div>
         {status.text ? (
           <div class="flex flex-row items-center gap-2">
@@ -645,7 +753,7 @@ export default function BoostsPanel(
               />
               <Switch
                 on={boost.enabled}
-                onClick={() => void commit({ ...boost, enabled: !boost.enabled }, boost.enabled ? "Boost off for this site." : "Boost on.")}
+                onClick={() => toggleEnabled(boost)}
               />
             </div>
           ))}
@@ -664,7 +772,7 @@ export default function BoostsPanel(
                         onClick={() => {
                           const target = activeSiteBoost;
                           selectBoost(target);
-                          void commit({ ...target, tint: null }, "Tint cleared.");
+                          void commit(target.id, { tint: null }, "Tint cleared.");
                         }}
                       >
                         <div class="size-4 rounded-full border border-border bg-surface flex flex-row items-center justify-center">
@@ -680,7 +788,7 @@ export default function BoostsPanel(
                         onClick={() => {
                           const target = activeSiteBoost;
                           selectBoost(target);
-                          void commit({ ...target, tint: tint.color, autoText: true }, "Tint applied.");
+                          void commit(target.id, { tint: tint.color, autoText: true }, "Tint applied.");
                         }}
                       >
                         <div class={`size-4 rounded-full border border-border bg-[${tint.color}]`} />
@@ -694,7 +802,7 @@ export default function BoostsPanel(
                   onClick={() => {
                     const target = activeSiteBoost;
                     selectBoost(target);
-                    void commit(shuffleBoost(target, Math.random), "Shuffled tint and font.");
+                    void commit(target.id, (current) => shuffleBoost(current, Math.random), "Shuffled tint and font.");
                   }}
                 />
               </div>
@@ -729,7 +837,7 @@ export default function BoostsPanel(
                         say(
                           watchMode
                             ? `Watching ${target.name}/styles.css — saves update live without reload.`
-                            : `Opened ${target.name}/styles.css — turn on Live watch or click Apply file.`,
+                            : `Opened ${target.name}/styles.css — turn on Live watch or click Apply.`,
                           "info",
                         );
                       })
@@ -766,6 +874,9 @@ export default function BoostsPanel(
                     setWatchModeState(next);
                     void engine.setWatchMode(next).then(() => {
                       say(next ? "Live watch on — CSS edits update this page without reload." : "Live watch off.");
+                    }).catch((error) => {
+                      setWatchModeState(!next);
+                      say(errorText(error), "error");
                     });
                   }}
                 />
@@ -785,7 +896,7 @@ export default function BoostsPanel(
                 <div class="text-xs text-muted truncate">{selected.matches[0] ?? ""}</div>
               </div>
               <Btn label="Open editor" primary onClick={() => setEditorOpen(true)} />
-              <Switch on={selected.enabled} onClick={() => update({ enabled: !selected.enabled })} />
+              <Switch on={selected.enabled} onClick={() => toggleEnabled(selected)} />
             </div>
           </Card>
         </div>
@@ -824,7 +935,7 @@ export default function BoostsPanel(
                     say(check.error, "error");
                     return;
                   }
-                  update({ matches: [value.trim(), ...selected.matches.slice(1)] }, "Site pattern updated.");
+                  update((current) => ({ matches: [value.trim(), ...current.matches.slice(1)] }), "Site pattern updated.");
                 }}
               />
               {selected.matches.length > 1 ? (
@@ -836,12 +947,17 @@ export default function BoostsPanel(
                 on={isSubdomainPattern(selected.matches[0] ?? "")}
                 onClick={() =>
                   update(
-                    { matches: [withSubdomains(selected.matches[0] ?? "", !isSubdomainPattern(selected.matches[0] ?? "")), ...selected.matches.slice(1)] },
+                    (current) => ({
+                      matches: [
+                        withSubdomains(current.matches[0] ?? "", !isSubdomainPattern(current.matches[0] ?? "")),
+                        ...current.matches.slice(1),
+                      ],
+                    }),
                     "Pattern updated.",
                   )
                 }
               />
-              <SwitchRow label="Enabled" on={selected.enabled} onClick={() => update({ enabled: !selected.enabled })} />
+              <SwitchRow label="Enabled" on={selected.enabled} onClick={() => toggleEnabled(selected)} />
               <div class="flex flex-row flex-wrap gap-1.5">
                 <Btn
                   label="Apply file"
@@ -881,7 +997,7 @@ export default function BoostsPanel(
                       .catch((error) => say(errorText(error), "error"));
                   }}
                 />
-                <Btn label="Shuffle" onClick={() => void commit(shuffleBoost(selected, Math.random), "Shuffled — new tint and font.")} />
+                <Btn label="Shuffle" onClick={() => update((current) => shuffleBoost(current, Math.random), "Shuffled tint and font.")} />
                 <Btn
                   label="Duplicate"
                   onClick={() => {
@@ -965,13 +1081,13 @@ export default function BoostsPanel(
                   onClick={() => update({ tint: null, invert: false, hue: 0, brightness: 100, contrast: 100, saturation: 100 }, "Colors reset.")}
                 />
               </div>
-              <SwitchRow label="Auto text color" hint="Readable text on the tint" on={selected.autoText} onClick={() => update({ autoText: !selected.autoText })} />
-              <SwitchRow label="Tint Ardia chrome" hint="Sidebar and toolbar follow the tint" on={selected.tintChrome} onClick={() => update({ tintChrome: !selected.tintChrome })} />
-              <SwitchRow label="Invert lightness" hint="Photos and video keep their colors" on={selected.invert} onClick={() => update({ invert: !selected.invert })} />
-              <StepperRow label="Hue rotate" display={`${selected.hue}°`} onMinus={() => update({ hue: Math.max(-180, selected.hue - 15) })} onPlus={() => update({ hue: Math.min(180, selected.hue + 15) })} />
-              <StepperRow label="Brightness" display={`${selected.brightness}%`} onMinus={() => update({ brightness: Math.max(50, selected.brightness - 5) })} onPlus={() => update({ brightness: Math.min(150, selected.brightness + 5) })} />
-              <StepperRow label="Contrast" display={`${selected.contrast}%`} onMinus={() => update({ contrast: Math.max(50, selected.contrast - 5) })} onPlus={() => update({ contrast: Math.min(150, selected.contrast + 5) })} />
-              <StepperRow label="Saturation" display={`${selected.saturation}%`} onMinus={() => update({ saturation: Math.max(0, selected.saturation - 5) })} onPlus={() => update({ saturation: Math.min(200, selected.saturation + 5) })} />
+              <SwitchRow label="Auto text color" hint="Readable text on the tint" on={selected.autoText} onClick={() => update((current) => ({ autoText: !current.autoText }))} />
+              <SwitchRow label="Tint Ardia chrome" hint="Sidebar and toolbar follow the tint" on={selected.tintChrome} onClick={() => update((current) => ({ tintChrome: !current.tintChrome }))} />
+              <SwitchRow label="Invert lightness" hint="Photos and video keep their colors" on={selected.invert} onClick={() => update((current) => ({ invert: !current.invert }))} />
+              <StepperRow label="Hue rotate" display={`${selected.hue}°`} onMinus={() => update((current) => ({ hue: Math.max(-180, current.hue - 15) }))} onPlus={() => update((current) => ({ hue: Math.min(180, current.hue + 15) }))} />
+              <StepperRow label="Brightness" display={`${selected.brightness}%`} onMinus={() => update((current) => ({ brightness: Math.max(50, current.brightness - 5) }))} onPlus={() => update((current) => ({ brightness: Math.min(150, current.brightness + 5) }))} />
+              <StepperRow label="Contrast" display={`${selected.contrast}%`} onMinus={() => update((current) => ({ contrast: Math.max(50, current.contrast - 5) }))} onPlus={() => update((current) => ({ contrast: Math.min(150, current.contrast + 5) }))} />
+              <StepperRow label="Saturation" display={`${selected.saturation}%`} onMinus={() => update((current) => ({ saturation: Math.max(0, current.saturation - 5) }))} onPlus={() => update((current) => ({ saturation: Math.min(200, current.saturation + 5) }))} />
             </Disclosure>
 
             <Divider />
@@ -982,7 +1098,7 @@ export default function BoostsPanel(
                   <Btn key={font.id} label={font.label} active={selected.font === font.id} onClick={() => update({ font: font.id })} />
                 ))}
               </div>
-              <StepperRow label="Size" display={`${selected.scale}%`} onMinus={() => update({ scale: Math.max(90, selected.scale - 5) })} onPlus={() => update({ scale: Math.min(150, selected.scale + 5) })} />
+              <StepperRow label="Size" display={`${selected.scale}%`} onMinus={() => update((current) => ({ scale: Math.max(90, current.scale - 5) }))} onPlus={() => update((current) => ({ scale: Math.min(150, current.scale + 5) }))} />
               <Segmented
                 value={selected.textCase}
                 options={[
@@ -998,7 +1114,7 @@ export default function BoostsPanel(
             <Divider />
 
             <Disclosure title="Zap & style" hint={selected.zaps.length > 0 ? `${selected.zaps.length} zapped` : "hide/copy elements"} open={openSection === "zap"} onToggle={() => setOpenSection(openSection === "zap" ? "none" : "zap")}>
-              <div class="text-xs text-muted w-full">Pick elements on the page. Zaps hide them; Copy styles grabs computed CSS into a rule.</div>
+              <div class="text-xs text-muted w-full">Zap hides parts of a page you don't want, such as banners, every time you visit. Style changes how an element looks. Copy styles starts a rule from its current look.</div>
               <div class="flex flex-row flex-wrap gap-1.5">
                 <Btn label={picking === "zap" ? "Zapping…" : "Zap element"} primary={picking === "zap"} onClick={() => void beginPick("zap")} />
                 <Btn label={picking === "copy" ? "Copying…" : "Copy styles"} primary={picking === "copy"} onClick={() => void beginPick("copy")} />
@@ -1017,13 +1133,13 @@ export default function BoostsPanel(
                             { value: "all", label: `All ×${zap.relatedCount}` },
                           ]}
                           onPick={(value) =>
-                            update({
-                              zaps: selected.zaps.map((entry, i) => (i === index ? { ...entry, useRelated: value === "all" } : entry)),
-                            })
+                            update((current) => ({
+                              zaps: current.zaps.map((entry) => (sameZap(entry, zap) ? { ...entry, useRelated: value === "all" } : entry)),
+                            }))
                           }
                         />
                       ) : null}
-                      <Btn label="Restore" quiet onClick={() => update({ zaps: selected.zaps.filter((_, i) => i !== index) }, "Element restored.")} />
+                      <Btn label="Restore" quiet onClick={() => update((current) => ({ zaps: current.zaps.filter((entry) => !sameZap(entry, zap)) }), "Element restored.")} />
                     </div>
                   ))}
                 </div>
@@ -1066,7 +1182,7 @@ export default function BoostsPanel(
                             key={candidate}
                             label={shortText(candidate, 26)}
                             active={rule.selector === candidate}
-                            onClick={() => updateRule(selectedRule, { ...rule, selector: candidate })}
+                            onClick={() => updateRule(rule, (current) => ({ ...current, selector: candidate }))}
                           />
                         ))}
                       </div>
@@ -1079,10 +1195,10 @@ export default function BoostsPanel(
                         label="×"
                         quiet
                         onClick={() =>
-                          updateRule(selectedRule, {
-                            ...rule,
-                            declarations: rule.declarations.filter((entry) => entry !== declaration),
-                          })
+                          updateRule(rule, (current) => ({
+                            ...current,
+                            declarations: current.declarations.filter((entry) => entry !== declaration),
+                          }))
                         }
                       />
                     </div>
@@ -1097,19 +1213,14 @@ export default function BoostsPanel(
                       <Btn
                         label="Width 720"
                         onClick={() => {
-                          let declarations = upsertDeclaration(rule.declarations, "max-width: 720px !important;");
-                          declarations = upsertDeclaration(declarations, "margin-left: auto !important;");
-                          declarations = upsertDeclaration(declarations, "margin-right: auto !important;");
-                          updateRule(selectedRule, { ...rule, declarations });
+                          addDeclarations(["max-width: 720px !important;", "margin-left: auto !important;", "margin-right: auto !important;"]);
                         }}
                       />
                       <Btn label="Rounded" onClick={() => addDeclaration("border-radius: 12px !important;")} />
                       <Btn
                         label="Flat"
                         onClick={() => {
-                          let declarations = upsertDeclaration(rule.declarations, "box-shadow: none !important;");
-                          declarations = upsertDeclaration(declarations, "border: none !important;");
-                          updateRule(selectedRule, { ...rule, declarations });
+                          addDeclarations(["box-shadow: none !important;", "border: none !important;"]);
                         }}
                       />
                       <Btn label="Pad 16" onClick={() => addDeclaration("padding: 16px !important;")} />
@@ -1140,7 +1251,10 @@ export default function BoostsPanel(
                       label="Delete rule"
                       danger
                       onClick={() => {
-                        update({ rules: selected.rules.filter((_, i) => i !== selectedRule) }, "Rule deleted.");
+                        update((current) => {
+                          const index = ruleIndex(current, rule);
+                          return { rules: current.rules.filter((_, i) => i !== index) };
+                        }, "Rule deleted.");
                         setSelectedRule(-1);
                       }}
                     />
@@ -1185,14 +1299,7 @@ export default function BoostsPanel(
                 />
                 <Btn
                   label="Paste"
-                  onClick={() => {
-                    void readText()
-                      .then((text) => {
-                        if (text) update({ css: text }, "CSS pasted and applied.");
-                        else say("Clipboard is empty.", "error");
-                      })
-                      .catch((error) => say(errorText(error), "error"));
-                  }}
+                  onClick={() => void pasteFile("css", "CSS pasted and applied.")}
                 />
                 <Btn
                   label="Copy"
@@ -1213,8 +1320,10 @@ export default function BoostsPanel(
                       active={hasPreset(selected.css, preset.id)}
                       onClick={() =>
                         update(
-                          { css: hasPreset(selected.css, preset.id) ? removePreset(selected.css, preset.id) : applyPreset(selected.css, preset.id) },
-                          hasPreset(selected.css, preset.id) ? "Preset removed." : "Preset added to styles.css.",
+                          (current) => ({
+                            css: hasPreset(current.css, preset.id) ? removePreset(current.css, preset.id) : applyPreset(current.css, preset.id),
+                          }),
+                          (next) => (hasPreset(next.css, preset.id) ? "Preset added to styles.css." : "Preset removed."),
                         )
                       }
                     />
@@ -1239,14 +1348,7 @@ export default function BoostsPanel(
                 />
                 <Btn
                   label="Paste"
-                  onClick={() => {
-                    void readText()
-                      .then((text) => {
-                        if (text) update({ js: text }, "JavaScript pasted. Reload the tab to run it.");
-                        else say("Clipboard is empty.", "error");
-                      })
-                      .catch((error) => say(errorText(error), "error"));
-                  }}
+                  onClick={() => void pasteFile("js", "JavaScript pasted. Reload the tab to run it.")}
                 />
                 <Btn
                   label="Copy"
@@ -1343,7 +1445,7 @@ export default function BoostsPanel(
                       {`${host}${badges.length > 0 ? ` · ${badges.join(" · ")}` : ""}`}
                     </div>
                   </div>
-                  <Switch on={boost.enabled} onClick={() => void commit({ ...boost, enabled: !boost.enabled })} />
+                  <Switch on={boost.enabled} onClick={() => toggleEnabled(boost)} />
                 </div>
               );
             })}
@@ -1352,17 +1454,53 @@ export default function BoostsPanel(
       </div>
 
       <div class="flex flex-col gap-2 w-full">
+        <SectionTitle title="Panel" hint="how ⇧⌘B opens it" />
+        <Card>
+          <Segmented
+            options={[
+              { value: "dock", label: "Dock" },
+              { value: "split", label: "Split pane" },
+            ]}
+            value={engine.panelStyle()}
+            onPick={(value) => {
+              const style = value === "split" ? "split" : "dock";
+              void runPanelAction(() => engine.setPanelStyle(style, windowId)).then(() => setPanelStyleState(engine.panelStyle()));
+            }}
+          />
+          <div class="text-xs text-muted w-full">
+            {engine.panelStyle() === "dock"
+              ? "Boosts opens in Ardia's dock and the page is never split. The dock shows in every Ardia window and follows the one you are using."
+              : "Boosts opens as a split pane beside the page. Each Ardia window has its own panel."}
+          </div>
+        </Card>
+      </div>
+
+      <div class="flex flex-col gap-2 w-full">
         <SectionTitle title="Folder" hint="plain files, git-friendly" />
         <Card>
           <div class="text-xs font-mono text-muted truncate">{engine.dir()}</div>
           <div class="text-xs text-muted w-full">
-            Each boost is a folder: boost.json + styles.css + script.js. Edit files directly or keep the folder in git — changes apply live.
+            {watchMode
+              ? "Each boost is a folder: boost.json + styles.css + script.js. Live watch is on, so saved edits apply right away."
+              : "Each boost is a folder: boost.json + styles.css + script.js. After editing a file, click Apply on that boost or turn on Live watch."}
           </div>
           <div class="flex flex-row flex-wrap gap-1.5">
             <Btn
               label="Open folder"
               onClick={() => {
                 void realHost.openPath(engine.dir()).catch((error) => say(errorText(error), "error"));
+              }}
+            />
+            <Btn
+              label="Rescan"
+              onClick={() => {
+                void engine
+                  .refresh()
+                  .then((list) => {
+                    refreshList(list);
+                    say(`Folder rescanned · ${list.length} boost${list.length === 1 ? "" : "s"}.`);
+                  })
+                  .catch((error) => say(errorText(error), "error"));
               }}
             />
             <Btn
@@ -1396,12 +1534,14 @@ export default function BoostsPanel(
           {engine.problems().map((problem) => (
             <div key={problem} class="flex flex-row items-center gap-2">
               <div class="size-2 rounded-full bg-danger shrink-0" />
-              <div class="text-xs text-danger">{problem}</div>
+              <div class="flex-1 min-w-0">
+                <div class="text-xs text-danger w-full">{problem}</div>
+              </div>
             </div>
           ))}
           <Divider />
           <div class="text-xs text-muted w-full">
-            Close hides the panel (boosts keep applying); ⇧⌘B reopens. Shortcuts: ⌘⌥B toggle this site. Commands: “Boosts: Zap Element”, “Boosts: Style Element”, “Boosts: New Boost”. Plugin Inspector: ⌥⇧⌘P.
+            Close hides the panel (boosts keep applying); ⇧⌘B reopens. Shortcuts: ⌘⌥B toggle this site, ⌘⌥Z undo, ⌘⌥⇧Z redo. Commands: “Boosts: Zap Element”, “Boosts: Style Element”, “Boosts: New Boost”. Plugin Inspector: ⌥⇧⌘P.
           </div>
         </Card>
       </div>
@@ -1413,7 +1553,7 @@ export default function BoostsPanel(
       <Modal
         open={true}
         title="Delete this Boost?"
-        message={`“${selected.name}” and its folder (boost.json, styles.css, script.js) will be removed. This cannot be undone from the panel.`}
+        message={`“${selected.name}” and its folder (boost.json, styles.css, script.js) will be removed. Undo brings those three files back until Ardia restarts.`}
         confirmLabel="Delete"
         cancelLabel="Cancel"
         destructive={true}
@@ -1447,9 +1587,9 @@ export default function BoostsPanel(
 }
 
 export function PagePanel(_props: {}, cx: ViewContext<{}>) {
-  return BoostsPanel({ mode: "page" }, cx as unknown as ViewContext<{ mode?: "split" | "dock" | "popout" | "page"; windowId?: string; mountId?: number }>);
+  return BoostsPanel({ mode: "page" }, cx as unknown as ViewContext<PanelProps>);
 }
 
 export function PopoutPanel(_props: {}, cx: ViewContext<{}>) {
-  return BoostsPanel({ mode: "popout" }, cx as unknown as ViewContext<{ mode?: "split" | "dock" | "popout" | "page"; windowId?: string; mountId?: number }>);
+  return BoostsPanel({ mode: "popout" }, cx as unknown as ViewContext<PanelProps>);
 }

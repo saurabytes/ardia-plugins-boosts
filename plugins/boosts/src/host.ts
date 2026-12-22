@@ -6,11 +6,14 @@ import { list as listScripts, registerScript, registerStyle, unregisterScript, u
 import { applyForSite } from "ardia/theme";
 import { active, close as closeTabHost, list as listTabsHost, open as openTabHost } from "ardia/tabs";
 import { call } from "ardia/browser";
-import { broadcast } from "ardia/extensions";
+import { broadcast, changed as scriptsChanged } from "ardia/extensions";
 import { notify, registerDock, registerSlot, unregister } from "ardia/chrome";
 import { changed, exists, mkdir, paths, readDir, readText, remove, unwatch, watch, writeText } from "ardia/fs";
 import { spawn } from "ardia/process";
 import type { Host, TabLike } from "./engine.ts";
+
+const scriptsReadyListeners = new Set<() => void>();
+let scriptsReadyWired = false;
 
 const watchCallbacks = new Map<number, (path: string) => void>();
 let watchWired = false;
@@ -95,6 +98,18 @@ export const realHost: Host = {
   unregisterStyle: (id) => unregisterStyle(id),
   registerScript: (script) => registerScript(script),
   unregisterScript: (id) => unregisterScript(id),
+  onScriptsReady: (listener) => {
+    if (!scriptsReadyWired) {
+      scriptsReadyWired = true;
+      scriptsChanged.on(() => {
+        for (const ready of [...scriptsReadyListeners]) ready();
+      });
+    }
+    scriptsReadyListeners.add(listener);
+    return () => {
+      scriptsReadyListeners.delete(listener);
+    };
+  },
   listRegistrations: () => listScripts(),
   applyForSite: (site, spec) => applyForSite(site, spec),
   activeTab: () => toTab(active()),
@@ -128,8 +143,21 @@ export const realHost: Host = {
       id: string;
       window: string;
       tabs: string[];
+      orientation?: "horizontal" | "vertical";
+      panes?: { tab: string; size: number }[];
     }[];
-    return Array.isArray(res) ? res.map((s) => ({ id: s.id, windowId: s.window, tabs: Array.isArray(s.tabs) ? s.tabs : [] })) : [];
+    if (!Array.isArray(res)) return [];
+    return res.map((split) => {
+      const tabs = Array.isArray(split.tabs) ? split.tabs : [];
+      const panes = Array.isArray(split.panes) ? split.panes : [];
+      return {
+        id: split.id,
+        windowId: split.window,
+        tabs,
+        orientation: split.orientation,
+        sizes: tabs.map((tab) => panes.find((pane) => pane.tab === tab)?.size ?? 0),
+      };
+    });
   },
   createSplit: async (tabs, orientation = "horizontal") => {
     const res = (await call("splits.create", { tabs, orientation })) as { id: string; window: string; tabs: string[] };
@@ -156,6 +184,14 @@ export const realHost: Host = {
   closeWindow: async (windowId, little) => {
     await call(little ? "littleArdia.close" : "windows.close", { window: windowId });
   },
+  windowExists: async (windowId) => {
+    try {
+      await call("windows.get", { window: windowId });
+      return true;
+    } catch {
+      return false;
+    }
+  },
   focusTab: async (tabId) => {
     await call("tabs.focus", { tab: tabId });
   },
@@ -164,7 +200,7 @@ export const realHost: Host = {
   },
   broadcast: (topic, payload) => broadcast(topic, payload),
   notify: (title, body) => notify(title, body),
-  registerDock: (options) => registerDock(options),
   registerSlot: (options) => registerSlot(options),
+  registerDock: (options) => registerDock(options),
   unregisterMount: (handle) => unregister(handle),
 };

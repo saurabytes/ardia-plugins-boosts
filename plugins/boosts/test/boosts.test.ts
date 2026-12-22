@@ -328,3 +328,30 @@ test("picker exports TOPIC_PICK_APPLIED and never falls back to zap on timeout",
   assert.equal(PICKER_CODE.includes('start("zap")'), false);
   assert.match(PICKER_CODE, /boosts:pick-ready/);
 });
+
+test("picker ignores start messages once its own pick has ended", () => {
+  const listeners = new Map<string, (payload: unknown) => void>();
+  const sent: string[] = [];
+  const element = () => ({ style: {}, addEventListener() {}, appendChild() {}, remove() {}, contains: () => false });
+  const keys = new Map<string, (event: unknown) => void>();
+  const page = {
+    document: {
+      createElement: element,
+      querySelector: element,
+      documentElement: element(),
+      addEventListener: (type: string, fn: (event: unknown) => void) => keys.set(type, fn),
+      removeEventListener: (type: string) => keys.delete(type),
+    },
+    bridge: { on: (topic: string, fn: (payload: unknown) => void) => listeners.set(topic, fn), send: (topic: string) => sent.push(topic) },
+  };
+  const run = new Function("window", "document", "globalThis", "location", "setTimeout", PICKER_CODE);
+  run({}, page.document, { ardiaPluginBridge: page.bridge }, { host: "example.com" }, () => {});
+  const start = listeners.get("boosts:pick-start")!;
+  start({ mode: "zap" });
+  assert.ok(keys.has("click"));
+  keys.get("keydown")!({ key: "Escape", preventDefault() {} });
+  assert.equal(keys.has("click"), false);
+  assert.ok(sent.includes("boosts:pick-done"));
+  start({ mode: "zap" });
+  assert.equal(keys.has("click"), false);
+});
