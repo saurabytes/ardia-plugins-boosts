@@ -201,6 +201,12 @@ export const realHost: Host = {
   broadcast: (topic, payload) => broadcast(topic, payload),
   notify: (title, body) => notify(title, body),
   registerSlot: (options) => registerSlot(options),
+  ardiaVersion: async () => {
+    // Ardia's own "status" call is closed to plugins.
+    const status = (await call("features.status", {})) as { updates?: { version?: unknown } } | null;
+    const version = status?.updates?.version;
+    return typeof version === "string" ? version : "";
+  },
   registerDock: (options) => registerDock(options),
   unregisterMount: (handle) => unregister(handle),
 };

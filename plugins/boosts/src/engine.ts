@@ -139,6 +139,8 @@ export interface Host {
     export?: string;
     props?: unknown;
   }): Promise<number>;
+  // The version of Ardia this runs in, such as "0.2.53-nightly.8".
+  ardiaVersion?(): Promise<string>;
   registerDock?(options: {
     id: string;
     title: string;
@@ -151,8 +153,29 @@ export interface Host {
 }
 
 // How the panel opens: in Ardia's own dock (the default), which every window
-// shows, or as a split pane beside the page, one per window.
-export type PanelStyle = "dock" | "split";
+// shows; beside the page inside one window ("window"); or as a split pane
+// beside the page, one per window.
+export type PanelStyle = "dock" | "window" | "split";
+
+// Before this version a page wrapped by a plugin went blank after a click in
+// the plugin's part (ardia-browser/ardia#13680).
+export const PAGE_WRAP_VERSION = "0.2.53-nightly.8";
+
+export function keepsWrappedPage(version: string): boolean {
+  const parse = (text: string) => /^v?(\d+)\.(\d+)\.(\d+)(?:-([a-z]+)\.(\d+))?/i.exec(text.trim());
+  const have = parse(version);
+  const need = parse(PAGE_WRAP_VERSION)!;
+  if (!have) return false;
+  for (const part of [1, 2, 3]) {
+    const diff = Number(have[part]) - Number(need[part]);
+    if (diff !== 0) return diff > 0;
+  }
+  // A finished release comes after its nightlies.
+  if (!have[4]) return !version.includes("-");
+  return have[4].toLowerCase() === need[4] && Number(have[5]) >= Number(need[5]);
+}
+
+export const PANEL_WIDTH = { min: 280, max: 640, fallback: 360 };
 
 export interface Settings {
   dir?: string;
@@ -161,6 +184,8 @@ export interface Settings {
   seeded?: boolean;
   sidebarSide?: "left" | "right";
   panel?: PanelStyle;
+  // Width of the "window" style's panel. Ardia sizes the other two.
+  panelWidth?: number;
 }
 
 // One change to a boost. A missing side means the boost did not exist then.
@@ -273,6 +298,8 @@ export function createEngine(host: Host) {
     targetTabId: string;
     side: "left" | "right";
     popped: boolean;
+    // Drawn around the page of targetTabId instead of in a tab of its own.
+    inline?: boolean;
     // Whether Ardia has ever reported this tab / window. A pop-out that was
     // never reported cannot be declared closed just because it is not listed.
     tabSeen: boolean;
@@ -291,6 +318,7 @@ export function createEngine(host: Host) {
   // can never attach to a mount from this one.
   const sessionId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   let nextMountId = 0;
+  let canWrapPage = false;
   let panelError = "";
   let panelOpQueue: Promise<unknown> = Promise.resolve();
   const lastWebTabByWindow = new Map<string, TabLike>();
@@ -435,6 +463,7 @@ export function createEngine(host: Host) {
   // counts as closed once something that used to report it stops doing so.
   async function isEntryAlive(entry: WindowPanel): Promise<boolean> {
     const tabs = host.listTabs();
+    if (entry.inline) return tabs.some((t) => windowKeyOf(t) === entry.windowId);
     if (!entry.panelTabId) {
       entry.panelTabId = tabs.find((t) => t.url.toLowerCase() === entry.pageUrl.toLowerCase())?.id ?? "";
     }
@@ -571,20 +600,79 @@ export function createEngine(host: Host) {
     }
   }
 
-  // Panels are Ardia pages of their own: a split pane beside the tab, or a
-  // separate window. They never wrap page content, so hovering or updating the
-  // panel cannot re-render the website, and other windows are left alone.
+  // Draws the panel beside the page by wrapping the active tab's page area.
+  // Ardia ties a wrapper to one tab, so the panel is mounted again for the tab
+  // the window switches to.
+  async function openInlineUnlocked(wKey: string, targetTab: TabLike, side: "left" | "right"): Promise<boolean> {
+    if (!canWrapPage) return failPanel(`This panel style needs Ardia ${PAGE_WRAP_VERSION} or later.`);
+    const existing = windowPanels.get(wKey);
+    const alive = existing ? await isEntryAlive(existing) : false;
+    if (existing && alive && existing.inline && existing.targetTabId === targetTab.id) {
+      existing.side = side;
+      return true;
+    }
+    if (existing && !alive && !(await disposePanelEntry(existing))) return false;
+    const mountId = ++nextMountId;
+    openingMounts.add(mountId);
+    let entry: WindowPanel;
+    try {
+      const slotHandle = await host.registerSlot({
+        slot: "content.root",
+        key: targetTab.id,
+        mode: "wrap",
+        view: "src/panel.tsx",
+        export: "default",
+        props: { mode: "window", windowId: wKey, mountId },
+      });
+      entry = {
+        mountId,
+        windowId: wKey,
+        pageUrl: "",
+        slotHandle,
+        panelTabId: "",
+        targetTabId: targetTab.id,
+        side,
+        popped: false,
+        inline: true,
+        tabSeen: false,
+        windowSeen: false,
+      };
+      trackPanel(entry);
+    } catch (error) {
+      return failPanel("Could not open the Boosts panel.", error);
+    } finally {
+      openingMounts.delete(mountId);
+    }
+    return existing && alive ? finishReplacing(existing, entry) : true;
+  }
+
+  // Keeps a window's inline panel with the tab that window shows. Moving
+  // between the panes of one split leaves it where it is.
+  async function followTab(entry: WindowPanel): Promise<void> {
+    const targetTab = resolveTargetTab(entry.windowId);
+    if (!targetTab || targetTab.id === entry.targetTabId || windowKeyOf(targetTab) !== entry.windowId) return;
+    try {
+      const split = (await windowSplits(entry.windowId)).find((s) => s.tabs.includes(targetTab.id));
+      if (split?.tabs.includes(entry.targetTabId)) return;
+    } catch {
+      // Without the split list, follow the tab.
+    }
+    await openInlineUnlocked(entry.windowId, targetTab, entry.side);
+  }
+
+  // The other panels are Ardia pages of their own: a split pane beside the tab,
+  // or a separate window. Other windows are left alone.
   async function openSplitPanelUnlocked(wKey: string, targetTab: TabLike, side: "left" | "right"): Promise<boolean> {
     const existing = windowPanels.get(wKey);
     const alive = existing ? await isEntryAlive(existing) : false;
-    if (existing && alive && !existing.popped && existing.targetTabId === targetTab.id && existing.side === side) {
+    if (existing && alive && !existing.popped && !existing.inline && existing.targetTabId === targetTab.id && existing.side === side) {
       return true;
     }
     if (!(await hasRoomForPanel(wKey, targetTab.id, existing?.panelTabId ?? ""))) {
       return openPopoutUnlocked(wKey, targetTab);
     }
     // Reuse the pane when switching sides or moving to another tab.
-    if (existing && alive && !existing.popped) {
+    if (existing && alive && !existing.popped && !existing.inline) {
       try {
         await pairSplitForTab(wKey, existing.panelTabId, targetTab.id, side);
         existing.targetTabId = targetTab.id;
@@ -594,8 +682,8 @@ export function createEngine(host: Host) {
         // Fall through to a fresh pane.
       }
     }
-    // A pop-out stays open until its replacement is ready.
-    const replaced = existing && alive && existing.popped ? existing : null;
+    // A pop-out or inline panel stays open until its replacement is ready.
+    const replaced = existing && alive && (existing.popped || existing.inline) ? existing : null;
     if (existing && !replaced && !(await disposePanelEntry(existing))) return false;
     if (!host.newTab || !host.createSplit) return failPanel("This Ardia build has no split view support.");
 
@@ -757,6 +845,7 @@ export function createEngine(host: Host) {
   }
 
   function panelStyle(): PanelStyle {
+    if (settings.panel === "window" && canWrapPage) return "window";
     return settings.panel === "split" ? "split" : "dock";
   }
 
@@ -786,16 +875,16 @@ export function createEngine(host: Host) {
       if (style === panelStyle()) return true;
       const wKey = resolveWindowKey(windowId);
       const moved = await withSetting("panel", style, async () => {
-        if (style === "split") return !nativeDock || replaceDock(wKey, () => splitUnlocked(wKey));
+        if (style === "window" && !canWrapPage) return failPanel(`This panel style needs Ardia ${PAGE_WRAP_VERSION} or later.`);
+        if (style !== "dock" && nativeDock) return replaceDock(wKey, () => besideUnlocked(wKey));
         const here = windowPanels.get(wKey);
-        return !here || here.popped || openDockUnlocked();
+        return !here || here.popped || dockUnlocked(wKey);
       });
       if (!moved) return false;
       let ok = true;
-      if (style === "dock") {
-        for (const entry of [...windowPanels.values()]) {
-          if (!entry.popped && !(await disposePanelEntry(entry))) ok = false;
-        }
+      for (const entry of [...windowPanels.values()]) {
+        const fits = entry.popped || (style !== "dock" && Boolean(entry.inline) === (style === "window"));
+        if (!fits && !(await disposePanelEntry(entry))) ok = false;
       }
       return ok;
     });
@@ -809,16 +898,17 @@ export function createEngine(host: Host) {
     });
   }
 
-  // Puts the panel in its place beside the page: the dock, or a split pane.
+  // Puts the panel in its place beside the page, whatever the style.
   function dockUnlocked(windowId?: string): Promise<boolean> {
-    return panelStyle() === "dock" ? openDockUnlocked() : splitUnlocked(windowId);
+    return panelStyle() === "dock" ? openDockUnlocked() : besideUnlocked(windowId);
   }
 
-  function splitUnlocked(windowId?: string): Promise<boolean> {
+  // Opens this window's own panel, inline or as a split pane.
+  function besideUnlocked(windowId?: string): Promise<boolean> {
     const targetTab = resolveTargetTab(windowId);
     if (!targetTab) return Promise.resolve(failPanel("Open a tab in this window first, then open Boosts."));
     const wKey = windowId && windowId.trim() ? windowId : windowKeyOf(targetTab);
-    return openSplitPanelUnlocked(wKey, targetTab, sidebarSide());
+    return (panelStyle() === "window" ? openInlineUnlocked : openSplitPanelUnlocked)(wKey, targetTab, sidebarSide());
   }
 
   // Makes sure a panel is showing. A pop-out already does that job, so it is
@@ -891,12 +981,12 @@ export function createEngine(host: Host) {
       if (existing && (await isEntryAlive(existing))) {
         const targetTab = resolveTargetTab(wKey);
         if (existing.popped) {
-          if (targetTab) await openSplitPanelUnlocked(wKey, targetTab, sidebarSide());
+          if (targetTab) await besideUnlocked(wKey);
           else await disposePanelEntry(existing);
           return false;
         }
         // Parked beside a tab that is no longer showing: bring it here.
-        if (targetTab && targetTab.id !== existing.targetTabId) {
+        if (!existing.inline && targetTab && targetTab.id !== existing.targetTabId) {
           return openSplitPanelUnlocked(wKey, targetTab, sidebarSide());
         }
         await disposePanelEntry(existing);
@@ -925,6 +1015,7 @@ export function createEngine(host: Host) {
     return enqueuePanelOp(async () => {
       for (const entry of [...windowPanels.values()]) {
         if (!(await isEntryAlive(entry))) await disposePanelEntry(entry);
+        else if (entry.inline) await followTab(entry);
       }
     });
   }
@@ -1686,6 +1777,11 @@ export function createEngine(host: Host) {
     const { sidebarWidth: _width, popGeom: _geom, panelStyle: _style, lastPlace: _place, ...current } = (stored && typeof stored === "object" ? stored : {}) as Settings &
       Record<string, unknown>;
     settings = current;
+    try {
+      canWrapPage = keepsWrappedPage((await host.ardiaVersion?.()) ?? "");
+    } catch {
+      canWrapPage = false;
+    }
     dir = settings.dir && settings.dir.trim() ? settings.dir.trim().replace(/\/$/, "") : defaultDir();
     await host.mkdir(dir);
     await loadAll();
@@ -1985,6 +2081,8 @@ export function createEngine(host: Host) {
     return panelAction(() =>
       withSetting("sidebarSide", side, async () => {
         if (nativeDock && !(await mountDockUnlocked(side))) return false;
+        // Inline panels draw their own side, so they only need telling.
+        for (const entry of windowPanels.values()) if (entry.inline) entry.side = side;
         const wKey = resolveWindowKey(windowId);
         const existing = windowPanels.get(wKey);
         if (!existing || existing.popped || existing.side === side) return true;
@@ -1992,6 +2090,18 @@ export function createEngine(host: Host) {
         return !targetTab || openSplitPanelUnlocked(wKey, targetTab, side);
       }),
     );
+  }
+
+  function panelWidth(): number {
+    const width = settings.panelWidth;
+    if (typeof width !== "number" || !Number.isFinite(width)) return PANEL_WIDTH.fallback;
+    return Math.min(PANEL_WIDTH.max, Math.max(PANEL_WIDTH.min, Math.round(width)));
+  }
+
+  async function setPanelWidth(width: number): Promise<void> {
+    settings = { ...settings, panelWidth: width };
+    settings.panelWidth = panelWidth();
+    await host.storageSet(SETTINGS_KEY, settings);
   }
 
   async function setWatchMode(watchMode: boolean): Promise<void> {
@@ -2429,6 +2539,9 @@ export function createEngine(host: Host) {
     setSidebarSide,
     panelStyle,
     setPanelStyle,
+    canWrapPage: () => canWrapPage,
+    panelWidth,
+    setPanelWidth,
     undo: () => step("undo"),
     redo: () => step("redo"),
     canUndo: () => undoStack.length > 0,

@@ -4,7 +4,7 @@
 // <NativeSlot /> so hovering or updating panel state never touches the webpage.
 
 import type { ViewContext } from "ardia/ui";
-import { Canvas, Favicon, Icon, Modal, TextInput } from "ardia/widgets";
+import { Canvas, Favicon, Icon, Modal, NativeSlot, TextInput } from "ardia/widgets";
 import { readText, writeText } from "ardia/clipboard";
 import {
   CSS_PRESETS,
@@ -31,11 +31,12 @@ import {
   type TextCase,
   type Zap,
 } from "./boosts.ts";
+import { PAGE_WRAP_VERSION, PANEL_WIDTH, type PanelStyle } from "./engine.ts";
 import { engine, realHost } from "./instance.ts";
 import { SLIDER_HEIGHT, SLIDER_WIDTH, clampStep, createThrottle, sliderCommands, valueFromX, type SliderSpec } from "./slider.ts";
 
 type TabLike = { id: string; windowId?: string; url: string; title: string; favicon?: string | null; loading?: boolean; active?: boolean; lastActiveAt?: number };
-type PanelProps = { mode?: "split" | "dock" | "popout" | "page"; windowId?: string; mountId?: number };
+type PanelProps = { mode?: "split" | "window" | "dock" | "popout" | "page"; windowId?: string; mountId?: number };
 type BoostChange = Partial<Boost> | ((current: Boost) => Partial<Boost> | null);
 type Status = { text: string; kind: "ok" | "error" | "info" };
 type Section = "color" | "type" | "zap" | "rules" | "css" | "js" | "settings" | "none";
@@ -67,6 +68,11 @@ function shortText(value: string, max: number): string {
 // The page-menu popover and the static panel page have no mount id to check
 // for liveness, so a new view takes over from the previous one of its kind.
 const unmountedViewCleanup = new Map<string, () => void>();
+
+// The "window" style draws a new view for each tab the window switches to, so
+// what was open in the panel is kept here, per window.
+type Place = { selectedId: string; editorOpen: boolean; openSection: Section; view: "main" | "settings" };
+const places = new Map<string, Place>();
 
 // ---------- primitives ----------
 
@@ -235,7 +241,8 @@ export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProp
   // The dock is shared by all windows, so it has no windowId and follows the
   // active one.
   const isDock = mode === "dock";
-  const isSide = mode === "split" || isDock;
+  const isInline = mode === "window";
+  const isSide = mode === "split" || isInline || isDock;
   const isPopout = mode === "popout";
   const mountId = typeof props.mountId === "number" ? props.mountId : undefined;
   const isLive = () => mountId === undefined || engine.isMountLive(mountId);
@@ -271,8 +278,12 @@ export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProp
     }
     refreshZapCheck();
   };
+  const place = isInline ? places.get(watchKey) : undefined;
   const initialSelected =
-    (tab && isWebUrl(tab.url) ? primaryBoostForUrl(boosts, tab.url) : null) ?? boosts[0] ?? null;
+    (tab && isWebUrl(tab.url) ? primaryBoostForUrl(boosts, tab.url) : null) ??
+    boosts.find((boost) => boost.id === place?.selectedId) ??
+    boosts[0] ??
+    null;
   const [selectedId, setSelectedId] = cx.useState<string>(initialSelected?.id ?? "");
   const [selectedRule, setSelectedRule] = cx.useState<number>(-1);
   const [search, setSearch] = cx.useState<string>("");
@@ -292,11 +303,11 @@ export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProp
   const [declDraft, setDeclDraft] = cx.useState<string>("");
   const [dirDraft, setDirDraft] = cx.useState<string>(() => engine.dir());
   const [listOpen, setListOpen] = cx.useState<boolean>(false);
-  const [editorOpen, setEditorOpenState] = cx.useState<boolean>(false);
+  const [editorOpen, setEditorOpenState] = cx.useState<boolean>(place?.editorOpen ?? false);
   const editorOpenRef = cx.useRef<boolean>(editorOpen);
-  const [openSection, setOpenSectionState] = cx.useState<Section>("color");
+  const [openSection, setOpenSectionState] = cx.useState<Section>(place?.openSection ?? "color");
   const openSectionRef = cx.useRef<Section>(openSection);
-  const [view, setViewState] = cx.useState<"main" | "settings">("main");
+  const [view, setViewState] = cx.useState<"main" | "settings">(place?.view ?? "main");
   const viewRef = cx.useRef<"main" | "settings">(view);
   const [problems, setProblems] = cx.useState<string[]>(() => engine.problems());
   const problemsRef = cx.useRef<string>(JSON.stringify(problems));
@@ -308,7 +319,11 @@ export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProp
   const zapSeqRef = cx.useRef<number>(0);
   const zapTimer = cx.useRef<ReturnType<typeof setTimeout> | null>(null);
   const [sidebarSide, setSidebarSideState] = cx.useState<"left" | "right">(() => engine.sidebarSide());
-  const [, setPanelStyleState] = cx.useState<"dock" | "split">(() => engine.panelStyle());
+  const [panelWidth, setPanelWidthState] = cx.useState<number>(() => engine.panelWidth());
+  const panelWidthRef = cx.useRef<number>(panelWidth);
+  const resizeRef = cx.useRef<{ x: number; width: number; startedAt: number; shownAt: number } | null>(null);
+  const [resizing, setResizing] = cx.useState<boolean>(false);
+  const [, setPanelStyleState] = cx.useState<PanelStyle>(() => engine.panelStyle());
   const wired = cx.useRef<boolean>(false);
   const wiringGen = cx.useRef<number>(0);
   const statusTimer = cx.useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -330,6 +345,7 @@ export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProp
   const allOff = engine.settings().allOff === true;
   const onCount = boosts.filter((boost) => boost.enabled).length;
   watchedIdRef.current = activeWatchBoost?.id ?? null;
+  if (isInline && isLive()) places.set(watchKey, { selectedId, editorOpen, openSection, view });
   if ((isSide || isPopout) && isLive()) {
     engine.setWatchedBoost(!dismissed && watchMode ? watchedIdRef.current : null, watchKey);
   }
@@ -627,6 +643,8 @@ export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProp
         cleanupTimers();
         return;
       }
+      // Another window's panel may have switched sides.
+      setSidebarSideState(engine.sidebarSide());
       if (event.kind === "updated") {
         const changedTab = event.tab;
         if (changedTab && typeof changedTab === "object") {
@@ -838,6 +856,37 @@ export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProp
     ...(boost.rules.length > 0 ? [`${boost.rules.length} rule${boost.rules.length === 1 ? "" : "s"}`] : []),
   ];
 
+  // While the edge is dragged, a clear layer over the page and panel takes the
+  // pointer. It is gone otherwise, so the page gets every event.
+  const startResize = (payload: { x: number }) => {
+    resizeRef.current = { x: payload.x, width: panelWidthRef.current, startedAt: Date.now(), shownAt: 0 };
+    setResizing(true);
+  };
+  const endResize = () => {
+    if (!resizeRef.current) return;
+    resizeRef.current = null;
+    setPanelWidthState(panelWidthRef.current);
+    setResizing(false);
+    void engine.setPanelWidth(panelWidthRef.current).catch((error) => say(errorText(error), "error"));
+  };
+  // Ardia does not say whether the button is still down, so a release outside
+  // the window goes unseen. The next press ends the drag instead.
+  const pressResize = () => {
+    if (resizeRef.current && Date.now() - resizeRef.current.startedAt > 120) endResize();
+  };
+  const moveResize = (payload: { x: number }) => {
+    const from = resizeRef.current;
+    if (!from) return;
+    const moved = sidebarSide === "right" ? from.x - payload.x : payload.x - from.x;
+    const next = Math.min(PANEL_WIDTH.max, Math.max(PANEL_WIDTH.min, Math.round(from.width + moved)));
+    if (next === panelWidthRef.current) return;
+    panelWidthRef.current = next;
+    // Each new width also resizes the page, so show at most 40 a second.
+    if (Date.now() - from.shownAt < 25) return;
+    from.shownAt = Date.now();
+    setPanelWidthState(next);
+  };
+
   const closeThisPanel = async () => {
     setDismissed(true);
     if (await runPanelAction(() => engine.closePanel(windowId, mountId))) cleanupTimers();
@@ -875,6 +924,7 @@ export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProp
             setSidebarSideState(next);
             void runPanelAction(() => engine.setSidebarSide(next, windowId)).then((ok) => {
               if (!ok) setSidebarSideState(sidebarSide);
+              else engine.notifyTabEvent({ kind: "updated" });
             });
           }}
         />
@@ -1699,19 +1749,25 @@ export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProp
           <Segmented
             options={[
               { value: "dock", label: "Dock" },
+              ...(engine.canWrapPage() ? [{ value: "window", label: "This window only" }] : []),
               { value: "split", label: "Split pane" },
             ]}
             value={engine.panelStyle()}
             onPick={(value) => {
-              const style = value === "split" ? "split" : "dock";
+              const style: PanelStyle = value === "split" || value === "window" ? value : "dock";
               void runPanelAction(() => engine.setPanelStyle(style, windowId)).then(() => setPanelStyleState(engine.panelStyle()));
             }}
           />
           <div class="text-xs text-muted w-full">
             {engine.panelStyle() === "dock"
               ? "Boosts opens in Ardia's dock and the page is never split. The dock shows in every Ardia window and follows the one you are using."
-              : "Boosts opens as a split pane beside the page. Each Ardia window has its own panel."}
+              : engine.panelStyle() === "window"
+                ? "Boosts opens beside the page in this window only, and stays there as you switch tabs. Drag its inner edge to resize it."
+                : "Boosts opens as a split pane beside the page. Each Ardia window has its own panel."}
           </div>
+          {engine.canWrapPage() ? null : (
+            <div class="text-xs text-muted w-full">{`A panel for one window only, without a split, needs Ardia ${PAGE_WRAP_VERSION} or later.`}</div>
+          )}
         </Card>
       </div>
 
@@ -1804,6 +1860,48 @@ export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProp
         onDismiss={() => setConfirmDelete(false)}
       />
     ) : null;
+
+  if (isInline) {
+    // The page itself is drawn by NativeSlot, so every path must keep it.
+    if (dismissed || !isLive()) {
+      return (
+        <div class="size-full">
+          <NativeSlot />
+        </div>
+      );
+    }
+    const onLeft = sidebarSide === "left";
+    const panel = (
+      <div
+        class={`w-[${panelWidth}px] shrink-0 h-full flex flex-col bg-background text-foreground overflow-hidden`}
+      >
+        {header}
+        {view === "settings" ? settingsBody : body}
+        {messageBar}
+        {modal}
+      </div>
+    );
+    const edge = (
+      <div
+        class={`w-1.5 shrink-0 h-full cursor-ew-resize border-border hover:bg-accent ${onLeft ? "border-r" : "border-l"} ${resizing ? "bg-accent" : "bg-background"}`}
+        onMouseDown={startResize}
+      />
+    );
+    return (
+      <div class="relative flex flex-row size-full">
+        {onLeft ? panel : null}
+        {onLeft ? edge : null}
+        <div class="flex-1 min-w-0 h-full">
+          <NativeSlot />
+        </div>
+        {onLeft ? null : edge}
+        {onLeft ? null : panel}
+        {resizing ? (
+          <div class="absolute inset-0 cursor-ew-resize" onMouseDown={pressResize} onMouseMove={moveResize} onMouseUp={endResize} />
+        ) : null}
+      </div>
+    );
+  }
 
   if (dismissed) {
     return <div />;
