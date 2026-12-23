@@ -363,16 +363,18 @@ function validHex(value: unknown): value is string {
 
 // Some sites (Tailwind's "important" build is one) mark their own rules
 // !important inside a cascade layer, which beats !important outside any layer.
-// Between layers the one declared first wins, so zaps go in their own layer and
-// this script declares it ahead of the page's stylesheets. The empty style
-// stays when Ardia swaps the boost's own style, which keeps the order.
+// Between layers the one declared first wins, so zaps and element rules go in
+// their own layers and this script declares both ahead of the page's
+// stylesheets, zaps first. The empty style stays when Ardia swaps the boost's
+// own style, which keeps the order.
 export const ZAP_LAYER = "ardia-boosts-zap";
-export const ZAP_LAYER_CODE = `(() => {
+export const RULES_LAYER = "ardia-boosts-rules";
+export const LAYER_CODE = `(() => {
   var root = document.documentElement;
   if (!root || document.querySelector("style[data-boosts-layer]")) return;
   var style = document.createElement("style");
   style.setAttribute("data-boosts-layer", "");
-  style.textContent = "@layer ${ZAP_LAYER};";
+  style.textContent = "@layer ${ZAP_LAYER}, ${RULES_LAYER};";
   root.insertBefore(style, root.firstChild);
 })();`;
 
@@ -466,8 +468,13 @@ export function generateCss(boost: Boost): string {
   for (const rule of boost.rules) {
     if (!validSelector(rule.selector) || rule.declarations.length === 0) continue;
     const declarations = rule.declarations.filter(validDeclaration).map(normalizeDeclaration);
-    if (declarations.length === 0) continue;
-    parts.push(`${rule.selector} {\n${declarations.map((entry) => `  ${entry}`).join("\n")}\n}`);
+    const block = (list: string[]) => `${rule.selector} {\n${list.map((entry) => `  ${entry}`).join("\n")}\n}`;
+    // Only !important gains from a layer; a plain declaration inside one would
+    // lose to every unlayered rule on the site.
+    const important = declarations.filter((entry) => /!\s*important\s*;$/i.test(entry));
+    const plain = declarations.filter((entry) => !important.includes(entry));
+    if (important.length > 0) parts.push(`@layer ${RULES_LAYER} {\n${block(important)}\n}`);
+    if (plain.length > 0) parts.push(block(plain));
   }
 
   const custom = boost.css.trim();

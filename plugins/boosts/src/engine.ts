@@ -13,6 +13,7 @@ import {
   hostOf,
   isWebUrl,
   makeBoostId,
+  parseWebUrl,
   patternForHost,
   primaryBoostForUrl,
   resetBoostEdits,
@@ -22,12 +23,20 @@ import {
   upsertDeclaration,
   validSelector,
   zapSelector,
-  ZAP_LAYER_CODE,
+  LAYER_CODE,
   type Boost,
   type Rule,
   type Zap,
 } from "./boosts.ts";
-import { PICKER_CODE, PICKER_ID, TOPIC_PICK_APPLIED, TOPIC_PICK_START, TOPIC_PICK_STOP } from "./picker.ts";
+import {
+  PICKER_CODE,
+  PICKER_ID,
+  TOPIC_PICK_APPLIED,
+  TOPIC_PICK_PROBE,
+  TOPIC_PICK_START,
+  TOPIC_PICK_STOP,
+  TOPIC_ZAP_CHECK,
+} from "./picker.ts";
 
 const BOOSTS_PAGE_PREFIX = "ardia://plugin/boosts/";
 const BOOSTS_PANEL_PAGE = /^ardia:\/\/plugin\/boosts\/(?:panel|popout)-/i;
@@ -35,6 +44,16 @@ const PICK_TIMEOUT_MS = 180000;
 const SCRIPTS_READY_MS = 3000;
 const PICKER_READY_MS = 6000;
 const MAX_SCRIPT_MATCHES = 32;
+const MAX_SCRIPTS = 32;
+// Idle pickers kept on boosted sites, so most picks need no reload. Two scripts
+// at most, leaving room for the boosts' own.
+const RESIDENT_SCRIPTS = 2;
+const PROBE_MS = 400;
+const ZAP_CHECK_MS = 500;
+// Every style update reloads Ardia's extension, so quick edits are gathered.
+const STYLE_QUIET_MS = 200;
+const STYLE_CAP_MS = 600;
+const MERGE_MS = 1500;
 
 export interface SplitLike {
   id: string;
@@ -210,6 +229,23 @@ function styleId(boostId: string): string {
 
 function scriptId(boostId: string): string {
   return `boost-${boostId}-script`;
+}
+
+function residentId(index: number): string {
+  return `boosts-resident-${index}`;
+}
+
+function sameZap(a: Zap, b: Zap): boolean {
+  return a.selector === b.selector && a.relatedSelector === b.relatedSelector;
+}
+
+// Whether a page's address is the tab's. Ardia may report a tab without a
+// scheme, and the fragment does not change which page it is.
+function samePage(tabUrl: string, href: string): boolean {
+  const a = parseWebUrl(tabUrl);
+  const b = parseWebUrl(href);
+  if (!a || !b) return tabUrl === href;
+  return a.hostname === b.hostname && a.port === b.port && a.pathname === b.pathname && a.search === b.search;
 }
 
 function errorText(error: unknown): string {
@@ -918,9 +954,118 @@ export function createEngine(host: Host) {
   const registeredStyleMatches = new Map<string, string>();
   const appliedCss = new Map<string, string>();
   const appliedBoosts = new Map<string, Boost>();
-  let zapLayerKey = "[]";
-  let zapLayerCount = 0;
+  let layerKey = "[]";
+  let layerCount = 0;
   const appliedJs = new Map<string, string>();
+  const registeredScripts = new Map<string, string>();
+  // The patterns each resident picker script holds; unset until first synced.
+  const residentChunks: (string[] | undefined)[] = [];
+  let applyingAll = false;
+  // Settles once Ardia has loaded the latest registration change.
+  let loading: Promise<void> = Promise.resolve();
+  const pendingStyles = new Map<string, { boost: Boost; css: string; since: number; timer: ReturnType<typeof setTimeout> }>();
+  const sentCss = new Map<string, string>();
+  const styleSentAt = new Map<string, number>();
+
+  // Call before a change that reloads Ardia's extension, so its ready event
+  // cannot be missed.
+  function changing(): void {
+    loading = scriptsReady();
+  }
+
+  function registerStyle(boost: Boost, css: string): void {
+    changing();
+    host.registerStyle({ id: styleId(boost.id), matches: boost.matches, excludeMatches: [], css, allFrames: false });
+    sentCss.set(boost.id, css);
+  }
+
+  function sendStyle(boost: Boost, css: string): boolean {
+    if (sentCss.get(boost.id) === css) return false;
+    if (host.updateStyle) {
+      changing();
+      try {
+        host.updateStyle(styleId(boost.id), css);
+        sentCss.set(boost.id, css);
+      } catch {
+        registerStyle(boost, css);
+      }
+    } else {
+      registerStyle(boost, css);
+    }
+    styleSentAt.set(boost.id, Date.now());
+    return true;
+  }
+
+  // The first change after a quiet moment goes at once. Ones that follow wait
+  // for a pause, but never so long that a slider drag stops showing.
+  function queueStyle(boost: Boost, css: string): void {
+    const now = Date.now();
+    const pending = pendingStyles.get(boost.id);
+    if (!pending && now - (styleSentAt.get(boost.id) ?? 0) >= STYLE_QUIET_MS) {
+      sendStyle(boost, css);
+      return;
+    }
+    if (pending) clearTimeout(pending.timer);
+    const since = pending?.since ?? now;
+    const wait = Math.max(0, Math.min(STYLE_QUIET_MS, since + STYLE_CAP_MS - now));
+    pendingStyles.set(boost.id, { boost, css, since, timer: setTimeout(() => flushStyle(boost.id), wait) });
+  }
+
+  function dropStyle(boostId: string): void {
+    const pending = pendingStyles.get(boostId);
+    if (pending) clearTimeout(pending.timer);
+    pendingStyles.delete(boostId);
+  }
+
+  function flushStyle(boostId: string): boolean {
+    const pending = pendingStyles.get(boostId);
+    if (!pending) return false;
+    dropStyle(boostId);
+    try {
+      return sendStyle(pending.boost, pending.css);
+    } catch (error) {
+      // Forgotten, so the next apply tries again.
+      appliedSignatures.delete(boostId);
+      console.warn("[Boosts]", `${pending.boost.name}: ${errorText(error)}`);
+      return false;
+    }
+  }
+
+  // Sends every waiting style now. True when anything was sent.
+  function flushStyles(): boolean {
+    let sent = false;
+    for (const id of [...pendingStyles.keys()]) sent = flushStyle(id) || sent;
+    return sent;
+  }
+
+  function removeStyle(boostId: string): void {
+    dropStyle(boostId);
+    registeredStyleMatches.delete(boostId);
+    sentCss.delete(boostId);
+    styleSentAt.delete(boostId);
+    if (host.unregisterStyle(styleId(boostId))) changing();
+  }
+
+  function removeScript(boostId: string): void {
+    registeredScripts.delete(boostId);
+    if (host.unregisterScript(scriptId(boostId))) changing();
+  }
+
+  // Resident pickers are a convenience, so they give up their room when a
+  // script that matters does not fit.
+  function registerScript(script: ScriptRegistration): void {
+    changing();
+    try {
+      host.registerScript(script);
+    } catch (error) {
+      if (!residentChunks.some((chunk) => chunk && chunk.length > 0)) throw error;
+      for (let index = 0; index < RESIDENT_SCRIPTS; index++) {
+        host.unregisterScript(residentId(index));
+        residentChunks[index] = [];
+      }
+      host.registerScript(script);
+    }
+  }
 
   function defaultDir(): string {
     const paths = host.paths();
@@ -1080,6 +1225,8 @@ export function createEngine(host: Host) {
     }
   }
 
+  // `before` is what is registered, so zaps made and then taken back during
+  // this pick are not in it and their removal is held too.
   function onlyAddsZaps(boost: Boost): boolean {
     const before = appliedBoosts.get(boost.id);
     if (!before || pick?.mode !== "zap" || pick.boostId !== boost.id || !boost.enabled || settings.allOff) return false;
@@ -1096,7 +1243,11 @@ export function createEngine(host: Host) {
   ): string[] {
     const errors: string[] = [];
     const signature = signatureFor(boost);
-    if (appliedSignatures.get(boost.id) === signature) return errors;
+    if (appliedSignatures.get(boost.id) === signature) {
+      // Back to what is registered, but the picker may still hide more.
+      if (heldBoosts.has(boost.id)) sendZaps(boost.id);
+      return errors;
+    }
     if (pick) {
       // Registering anything reloads the picker's extension and cuts it off, so
       // new zaps wait for the pick to end. Any other change ends the pick.
@@ -1114,37 +1265,23 @@ export function createEngine(host: Host) {
     const prevJs = appliedJs.get(boost.id) ?? "";
     const matchesKey = JSON.stringify(boost.matches);
     try {
-      if (active) {
-        if (nextCss) {
-          const id = styleId(boost.id);
-          if (host.updateStyle && registeredStyleMatches.get(boost.id) === matchesKey) {
-            try {
-              host.updateStyle(id, nextCss);
-            } catch {
-              host.registerStyle({
-                id,
-                matches: boost.matches,
-                excludeMatches: [],
-                css: nextCss,
-                allFrames: false,
-              });
-            }
-          } else {
-            host.registerStyle({
-              id,
-              matches: boost.matches,
-              excludeMatches: [],
-              css: nextCss,
-              allFrames: false,
-            });
-            registeredStyleMatches.set(boost.id, matchesKey);
-          }
+      if (nextCss) {
+        if (registeredStyleMatches.get(boost.id) === matchesKey) {
+          queueStyle(boost, nextCss);
         } else {
-          host.unregisterStyle(styleId(boost.id));
-          registeredStyleMatches.delete(boost.id);
+          dropStyle(boost.id);
+          registerStyle(boost, nextCss);
+          registeredStyleMatches.set(boost.id, matchesKey);
         }
-        if (nextJs) {
-          host.registerScript({
+      } else {
+        removeStyle(boost.id);
+      }
+      if (nextJs) {
+        // Registering the same script again would still reload the extension.
+        const key = JSON.stringify([boost.matches, nextJs, boost.runAt, boost.world]);
+        if (registeredScripts.get(boost.id) !== key) {
+          registeredScripts.delete(boost.id);
+          registerScript({
             id: scriptId(boost.id),
             matches: boost.matches,
             excludeMatches: [],
@@ -1153,13 +1290,10 @@ export function createEngine(host: Host) {
             world: boost.world,
             allFrames: false,
           });
-        } else {
-          host.unregisterScript(scriptId(boost.id));
+          registeredScripts.set(boost.id, key);
         }
       } else {
-        host.unregisterStyle(styleId(boost.id));
-        registeredStyleMatches.delete(boost.id);
-        host.unregisterScript(scriptId(boost.id));
+        removeScript(boost.id);
       }
     } catch (error) {
       errors.push(`${boost.name}: ${errorText(error)}`);
@@ -1184,8 +1318,8 @@ export function createEngine(host: Host) {
       appliedSignatures.set(boost.id, signature);
       appliedCss.set(boost.id, nextCss);
       appliedBoosts.set(boost.id, boost);
-      syncZapLayer();
       appliedJs.set(boost.id, nextJs);
+      if (!applyingAll) syncPageScripts();
       if (source === "external") {
         const cssChanged = prevCss !== nextCss;
         const jsChanged = prevJs !== nextJs;
@@ -1211,41 +1345,90 @@ export function createEngine(host: Host) {
     return errors;
   }
 
+  function liveBoosts(): Boost[] {
+    return settings.allOff ? [] : [...appliedBoosts.values()].filter((boost) => boost.enabled);
+  }
+
+  function patternsOf(list: Boost[]): string[] {
+    return [...new Set(list.flatMap((boost) => boost.matches))].sort();
+  }
+
   // Ardia takes at most 32 patterns a script, so a long list is split.
-  function syncZapLayer(): void {
-    const zapped = [...appliedBoosts.values()].filter((boost) => boost.enabled && !settings.allOff && boost.zaps.length > 0);
-    const matches = [...new Set(zapped.flatMap((boost) => boost.matches))].sort();
+  function syncLayers(): void {
+    const layered = liveBoosts().filter(
+      (boost) => boost.zaps.length > 0 || boost.rules.some((rule) => rule.declarations.length > 0),
+    );
+    const matches = patternsOf(layered);
     const key = JSON.stringify(matches);
-    if (key === zapLayerKey) return;
+    if (key === layerKey) return;
     const count = Math.ceil(matches.length / MAX_SCRIPT_MATCHES);
     try {
       for (let index = 0; index < count; index++) {
-        host.registerScript({
-          id: `boosts-zap-layer-${index}`,
+        registerScript({
+          id: `boosts-layers-${index}`,
           matches: matches.slice(index * MAX_SCRIPT_MATCHES, (index + 1) * MAX_SCRIPT_MATCHES),
           excludeMatches: [],
-          code: ZAP_LAYER_CODE,
+          code: LAYER_CODE,
           runAt: "document_start",
           world: "ISOLATED",
           allFrames: false,
         });
       }
-      for (let index = count; index < zapLayerCount; index++) host.unregisterScript(`boosts-zap-layer-${index}`);
-      zapLayerCount = count;
-      zapLayerKey = key;
+      for (let index = count; index < layerCount; index++) {
+        if (host.unregisterScript(`boosts-layers-${index}`)) changing();
+      }
+      layerCount = count;
+      layerKey = key;
     } catch {
-      // Zaps still work on most sites; the next change tries again.
+      // Zaps and rules still work on most sites; the next change tries again.
     }
+  }
+
+  function pickerScript(id: string, matches: string[]): ScriptRegistration {
+    return { id, matches, excludeMatches: [], code: PICKER_CODE, runAt: "document_idle", world: "ISOLATED", allFrames: false };
+  }
+
+  // Only chunks whose patterns changed are touched.
+  function syncResident(): void {
+    const live = liveBoosts();
+    const matches = patternsOf(live);
+    // One slot stays free for a pick on a site these do not cover.
+    const room = MAX_SCRIPTS - live.filter((boost) => boost.js.trim()).length - layerCount - 1;
+    const count = Math.max(0, Math.min(RESIDENT_SCRIPTS, Math.ceil(matches.length / MAX_SCRIPT_MATCHES), room));
+    for (let index = 0; index < RESIDENT_SCRIPTS; index++) {
+      const chunk = index < count ? matches.slice(index * MAX_SCRIPT_MATCHES, (index + 1) * MAX_SCRIPT_MATCHES) : [];
+      if (sameValue(residentChunks[index], chunk)) continue;
+      try {
+        if (chunk.length > 0) {
+          changing();
+          host.registerScript(pickerScript(residentId(index), chunk));
+        } else if (host.unregisterScript(residentId(index))) {
+          changing();
+        }
+        residentChunks[index] = chunk;
+      } catch {
+        // Best effort: a pick then registers its own picker and reloads.
+        residentChunks[index] = undefined;
+      }
+    }
+  }
+
+  function syncPageScripts(): void {
+    syncLayers();
+    syncResident();
   }
 
   function applyAll(source: "internal" | "external" = "internal"): string[] {
     const errors: string[] = [];
     const live = new Set<string>();
+    // Page scripts that cover several boosts are synced once, after all of them.
+    applyingAll = true;
     for (const boost of boosts) {
       live.add(styleId(boost.id));
       live.add(scriptId(boost.id));
       errors.push(...applyBoost(boost, source));
     }
+    applyingAll = false;
     // Forget boosts whose folders are gone, so they apply again if restored.
     const removed = [...appliedSignatures.keys()].filter((id) => !get(id));
     for (const id of removed) {
@@ -1253,10 +1436,12 @@ export function createEngine(host: Host) {
       appliedCss.delete(id);
       appliedBoosts.delete(id);
       appliedJs.delete(id);
+      dropStyle(id);
       registeredStyleMatches.delete(id);
+      sentCss.delete(id);
       diskSnapshot.delete(id);
     }
-    syncZapLayer();
+    syncPageScripts();
     for (const site of [...appliedChromeSites]) {
       // A removed boost may have been the one tinting this site, so hand the
       // site to another boost that tints it, or clear it.
@@ -1277,8 +1462,11 @@ export function createEngine(host: Host) {
         }
       }
       for (const script of registrations.scripts) {
-        if (script.id.startsWith("boost-") && script.id.endsWith("-script") && !live.has(script.id)) {
+        const orphan = script.id.startsWith("boost-") && script.id.endsWith("-script") && !live.has(script.id);
+        // "boosts-zap-layer-" is what earlier versions called the layer script.
+        if (orphan || script.id.startsWith("boosts-zap-layer-")) {
           host.unregisterScript(script.id);
+          if (orphan) registeredScripts.delete(script.id.slice("boost-".length, -"-script".length));
         }
       }
     } catch {
@@ -1544,14 +1732,18 @@ export function createEngine(host: Host) {
     return enqueueFileOp(() => upsertUnlocked(boost));
   }
 
-  async function upsertUnlocked(boost: Boost, record = true): Promise<{ boost: Boost; errors: string[] }> {
+  async function upsertUnlocked(
+    boost: Boost,
+    record = true,
+    merge?: string,
+  ): Promise<{ boost: Boost; errors: string[] }> {
     const before = get(boost.id);
     const clean = sanitizeBoost(boost, boost.css, boost.js, boost.id);
     if (!clean) throw new Error("Boost has no valid site pattern.");
     clean.updatedAt = Date.now();
     await saveBoost(clean);
     storeBoost(clean);
-    if (record) recordChange({ boostId: clean.id, before, after: get(clean.id) });
+    if (record) recordChange({ boostId: clean.id, before, after: get(clean.id) }, merge);
     const errors = applyBoost(clean);
     void syncSubWatches();
     notifyBoostsChanged();
@@ -1573,12 +1765,13 @@ export function createEngine(host: Host) {
   function edit(
     boostId: string,
     change: Partial<Boost> | ((current: Boost) => Partial<Boost> | null),
+    options: { merge?: string } = {},
   ): Promise<{ boost: Boost; errors: string[] }> {
     return enqueueFileOp(async () => {
       const current = await latestFromDisk(boostId);
       const patch = typeof change === "function" ? change(current) : change;
       if (!patch) return { boost: current, errors: [] };
-      return upsertUnlocked({ ...current, ...patch, id: current.id });
+      return upsertUnlocked({ ...current, ...patch, id: current.id }, true, options.merge);
     });
   }
 
@@ -1599,9 +1792,8 @@ export function createEngine(host: Host) {
   async function removeUnlocked(boostId: string, change: HistoryEntry | null): Promise<void> {
     if (pick) endPick();
     const boost = get(boostId);
-    host.unregisterStyle(styleId(boostId));
-    registeredStyleMatches.delete(boostId);
-    host.unregisterScript(scriptId(boostId));
+    removeStyle(boostId);
+    removeScript(boostId);
     if (boost) {
       for (const site of boostHosts(boost)) {
         const nextSpec = fallbackSiteThemeSpec(boostId, site);
@@ -1618,8 +1810,8 @@ export function createEngine(host: Host) {
     appliedSignatures.delete(boostId);
     appliedCss.delete(boostId);
     appliedBoosts.delete(boostId);
-    syncZapLayer();
     appliedJs.delete(boostId);
+    syncPageScripts();
     diskSnapshot.delete(boostId);
     boosts = boosts.filter((entry) => entry.id !== boostId);
     void syncSubWatches();
@@ -1633,13 +1825,40 @@ export function createEngine(host: Host) {
   let undoStack: HistoryEntry[] = [];
   let redoStack: HistoryEntry[] = [];
 
-  function recordChange(entry: HistoryEntry): void {
+  // The entry a following edit with the same merge key may join.
+  let mergeRun: { key: string; at: number; entry: HistoryEntry } | null = null;
+
+  function recordChange(entry: HistoryEntry, merge?: string): void {
     if (entry.before && entry.after && changedFields(entry.before, entry.after).length === 0) return;
-    undoStack = [...undoStack, entry].slice(-MAX_HISTORY);
+    const run = mergeRun;
+    mergeRun = null;
+    let next = entry;
+    const top = undoStack.at(-1);
+    if (
+      merge &&
+      run &&
+      run.key === merge &&
+      run.entry === top &&
+      top.boostId === entry.boostId &&
+      Date.now() - run.at <= MERGE_MS &&
+      // An outside edit in between must not become part of this step.
+      top.after &&
+      entry.before &&
+      changedFields(top.after, entry.before).length === 0
+    ) {
+      next = { boostId: entry.boostId, before: top.before, after: entry.after };
+      undoStack = undoStack.slice(0, -1);
+      redoStack = [];
+      // Dragged back to where it started: nothing left to undo.
+      if (next.before && next.after && changedFields(next.before, next.after).length === 0) return;
+    }
+    undoStack = [...undoStack, next].slice(-MAX_HISTORY);
     redoStack = [];
+    if (merge) mergeRun = { key: merge, at: Date.now(), entry: next };
   }
 
   function clearHistory(): void {
+    mergeRun = null;
     undoStack = [];
     redoStack = [];
   }
@@ -1676,6 +1895,7 @@ export function createEngine(host: Host) {
       const undoing = direction === "undo";
       const entry = undoing ? undoStack.at(-1) : redoStack.at(-1);
       if (!entry) return null;
+      mergeRun = null;
       const from = undoing ? entry.after : entry.before;
       const to = undoing ? entry.before : entry.after;
       const what = describeChange(entry);
@@ -1813,6 +2033,7 @@ export function createEngine(host: Host) {
     dir = clean;
     diskSnapshot.clear();
     clearHistory();
+    for (const id of [...pendingStyles.keys()]) dropStyle(id);
     appliedSignatures.clear();
     registeredStyleMatches.clear();
     appliedCss.clear();
@@ -1835,6 +2056,7 @@ export function createEngine(host: Host) {
     await host.mkdir(dir);
     diskSnapshot.clear();
     clearHistory();
+    for (const id of [...pendingStyles.keys()]) dropStyle(id);
     appliedSignatures.clear();
     registeredStyleMatches.clear();
     appliedCss.clear();
@@ -1849,21 +2071,71 @@ export function createEngine(host: Host) {
   async function addZap(boostId: string, zap: Zap): Promise<Boost> {
     if (!validSelector(zap.selector)) throw new Error("That element cannot be zapped.");
     const result = await edit(boostId, (current) => {
-      const exists = current.zaps.some(
-        (entry) => entry.selector === zap.selector && entry.relatedSelector === zap.relatedSelector,
-      );
-      if (exists) return null;
+      if (current.zaps.some((entry) => sameZap(entry, zap))) return null;
       if (current.zaps.length >= LIMITS.MAX_ZAPS) throw new Error(`A boost can hold ${LIMITS.MAX_ZAPS} zaps. Restore one first.`);
+      if (pick?.mode === "zap" && pick.boostId === boostId) pick.added.push(zap);
       return { zaps: [...current.zaps, zap] };
     });
     return result.boost;
   }
 
   // Tells the picker which elements to hide while the boost's style waits.
-  function sendZaps(boostId: string): void {
+  // `added` counts this pick's zaps that are still there.
+  function sendZaps(boostId: string, restored?: string): void {
     if (pick?.mode !== "zap" || pick.boostId !== boostId) return;
     const boost = get(boostId);
-    if (boost) host.broadcast(TOPIC_PICK_APPLIED, { mode: "zap", boostId, selectors: boost.zaps.map(zapSelector) });
+    if (!boost) return;
+    const added = pick.added.filter((zap) => boost.zaps.some((entry) => sameZap(entry, zap))).length;
+    const payload = { mode: "zap", boostId, selectors: boost.zaps.map(zapSelector), added };
+    host.broadcast(TOPIC_PICK_APPLIED, restored === undefined ? payload : { ...payload, restored });
+  }
+
+  // Takes back the newest zap made in this pick. It was never registered, so
+  // removing it is held like adding it was.
+  async function unpick(): Promise<Zap | null> {
+    const current = pendingPick();
+    if (current?.mode !== "zap") return null;
+    let removed: Zap | null = null;
+    await edit(current.boostId, (boost) => {
+      let zap = current.added.pop();
+      // Ones already restored from the panel are passed over.
+      while (zap && !boost.zaps.some((entry) => sameZap(entry, zap!))) zap = current.added.pop();
+      if (!zap) return null;
+      removed = zap;
+      return { zaps: boost.zaps.filter((entry) => !sameZap(entry, zap!)) };
+    });
+    const zap = removed as Zap | null;
+    if (zap) sendZaps(current.boostId, zap.label);
+    return zap;
+  }
+
+  const zapChecks = new Map<string, { selectors: string[]; done: (counts: Record<string, number> | null) => void }>();
+  let nextRequest = 0;
+
+  // How many elements each of a boost's zaps matches on an open page, or null
+  // when no page script there can say.
+  function checkZaps(boostId: string, url: string): Promise<Record<string, number> | null> {
+    const boost = get(boostId);
+    if (!boost) return Promise.resolve(null);
+    const selectors = [...new Set(boost.zaps.map(zapSelector))];
+    if (selectors.length === 0) return Promise.resolve({});
+    const request = `${sessionId}-z${++nextRequest}`;
+    return new Promise((resolve) => {
+      const done = (counts: Record<string, number> | null) => {
+        clearTimeout(timer);
+        zapChecks.delete(request);
+        resolve(counts);
+      };
+      const timer = setTimeout(() => done(null), ZAP_CHECK_MS);
+      zapChecks.set(request, { selectors, done });
+      host.broadcast(TOPIC_ZAP_CHECK, { request, url, selectors });
+    });
+  }
+
+  function zapCounts(payload: { request?: string; counts?: Record<string, unknown> }): void {
+    const check = zapChecks.get(payload.request ?? "");
+    if (!check) return;
+    check.done(Object.fromEntries(check.selectors.map((selector) => [selector, Number(payload.counts?.[selector]) || 0])));
   }
 
   // Adds a rule, or fills in the one that already covers the selector. Styles
@@ -1889,7 +2161,14 @@ export function createEngine(host: Host) {
     mode: "zap" | "style" | "copy";
     at: number;
     windowId?: string;
+    tabId: string;
+    url: string;
+    // Zaps made during this pick, oldest first.
+    added: Zap[];
+    // The page script told to start.
+    page?: string;
   }
+  let probe: { request: string; done: (answered: boolean) => void } | null = null;
   let pick: PendingPick | null = null;
   let pickerRegistered = false;
   let pickExpireTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1931,11 +2210,50 @@ export function createEngine(host: Host) {
     }, PICKER_READY_MS);
   }
 
-  function pickerReady(): void {
-    if (!pendingPick()) return;
+  // Only the page named in `to` starts, so pickers in other tabs stay idle.
+  function startPage(current: PendingPick, url: string, to?: string): void {
     clearReadyTimer();
-    host.broadcast(TOPIC_PICK_START, { mode: pick?.mode });
-    if (pick) sendZaps(pick.boostId);
+    current.page = to;
+    host.broadcast(TOPIC_PICK_START, { mode: current.mode, url, to });
+    sendZaps(current.boostId);
+  }
+
+  // A page script has loaded. It is started only if it is the visible page of
+  // the tab being picked in.
+  function pickerReady(ready?: { id?: string; href?: string; visible?: boolean }): void {
+    const current = pendingPick();
+    if (!current) return;
+    const url = host.listTabs().find((tab) => tab.id === current.tabId)?.url ?? current.url;
+    if (ready) {
+      if (!ready.id || ready.id === current.page || ready.visible === false) return;
+      if (typeof ready.href !== "string" || !samePage(url, ready.href)) return;
+    }
+    startPage(current, ready?.href ?? url, ready?.id);
+    probe?.done(true);
+  }
+
+  // A resident picker answered that it is on the tab's page.
+  function pickerAlive(answer: { request?: string; id?: string }): void {
+    const current = pendingPick();
+    if (!current || !probe || answer.request !== probe.request || !answer.id) return;
+    startPage(current, current.url, answer.id);
+    probe.done(true);
+  }
+
+  // Asks whether an idle picker is already running on the tab's page.
+  function probePicker(current: PendingPick): Promise<boolean> {
+    const request = `${sessionId}-p${++nextRequest}`;
+    return new Promise((resolve) => {
+      const done = (answered: boolean) => {
+        clearTimeout(timer);
+        probe = null;
+        resolve(answered);
+      };
+      const timer = setTimeout(() => done(false), PROBE_MS);
+      probe = { request, done };
+      // Nothing connected means nothing to wait for.
+      if (host.broadcast(TOPIC_PICK_PROBE, { request, url: current.url }) === 0) done(false);
+    });
   }
 
   function endPick(): void {
@@ -1952,7 +2270,7 @@ export function createEngine(host: Host) {
     boostId: string,
     mode: "zap" | "style" | "copy",
     windowId?: string,
-  ): Promise<{ tabId: string; host: string }> {
+  ): Promise<{ tabId: string; host: string; reloaded: boolean }> {
     const boost = get(boostId);
     if (!boost) throw new Error("Boost not found.");
     const tab = resolveTargetTab(windowId);
@@ -1962,28 +2280,40 @@ export function createEngine(host: Host) {
     }
     if (settings.allOff) throw new Error("All boosts are off. Turn them on first.");
     if (!boost.enabled) throw new Error(`${boost.name} is off. Turn it on first.`);
-    stopPick();
-    const current: PendingPick = { boostId, mode, at: Date.now(), windowId: windowId ?? tab.windowId };
-    const started = { tabId: tab.id, host: hostOf(tab.url) };
+    // A waiting style sent mid-pick would cut the picker off.
+    const waited = flushStyles();
+    const flushed = stopPick() || waited;
+    const current: PendingPick = {
+      boostId,
+      mode,
+      at: Date.now(),
+      windowId: windowId ?? tab.windowId,
+      tabId: tab.id,
+      url: tab.url,
+      added: [],
+    };
+    const started = { tabId: tab.id, host: hostOf(tab.url), reloaded: false };
     pick = current;
-    const ready = scriptsReady();
-    host.registerScript({
-      id: PICKER_ID,
-      matches: [...boost.matches],
-      excludeMatches: [],
-      code: PICKER_CODE,
-      runAt: "document_idle",
-      world: "ISOLATED",
-      allFrames: false,
-    });
-    pickerRegistered = true;
     if (pickExpireTimer) clearTimeout(pickExpireTimer);
     pickExpireTimer = setTimeout(() => {
       pickExpireTimer = null;
       endPick();
     }, PICK_TIMEOUT_MS);
-    await ready;
+    // A resident script covering the boost needs no registration of its own,
+    // and adding then removing one would cut every resident off.
+    const resident = boost.matches.every((pattern) => residentChunks.some((chunk) => chunk?.includes(pattern)));
+    // A flush just reloaded the extension, so no open page has a live script.
+    if (resident && !flushed && (await probePicker(current))) return started;
     if (pick !== current) return started;
+    if (!resident) {
+      changing();
+      host.registerScript(pickerScript(PICKER_ID, [...boost.matches]));
+      pickerRegistered = true;
+    }
+    await loading;
+    if (pick !== current) return started;
+    // It may have loaded and started while Ardia was settling.
+    if (current.page) return started;
     awaitPicker(current, tab.id, started.host, true);
     try {
       await host.reloadTab(tab.id);
@@ -1991,25 +2321,31 @@ export function createEngine(host: Host) {
       stopPick();
       throw error;
     }
-    return started;
+    return { ...started, reloaded: true };
   }
 
-  function stopPick(): void {
+  // True when waiting styles had to be sent.
+  function stopPick(): boolean {
+    const running = pick !== null || pickerRegistered;
     pick = null;
+    probe?.done(false);
     if (pickExpireTimer) {
       clearTimeout(pickExpireTimer);
       pickExpireTimer = null;
     }
     clearReadyTimer();
-    if (pickerRegistered) {
-      pickerRegistered = false;
+    if (running) {
       try {
         host.broadcast(TOPIC_PICK_STOP, {});
       } catch {
         // The picker also stops by itself once its extension reloads.
       }
+    }
+    // Only this pick's own script goes; resident ones stay for the next pick.
+    if (pickerRegistered) {
+      pickerRegistered = false;
       try {
-        host.unregisterScript(PICKER_ID);
+        if (host.unregisterScript(PICKER_ID)) changing();
       } catch {
         // Picker may already be gone.
       }
@@ -2020,6 +2356,8 @@ export function createEngine(host: Host) {
       const boost = get(id);
       if (boost) applyBoost(boost);
     }
+    // The page keeps zaps hidden only until the boost's own style arrives.
+    return flushStyles();
   }
 
   // Sync a boost's files from disk and apply styles live without reloading
@@ -2031,6 +2369,7 @@ export function createEngine(host: Host) {
     const synced = await syncBoostFiles(boostId);
     if (!synced) throw new Error("That boost no longer exists on disk.");
     if (synced.problem) throw new Error(synced.problem);
+    flushStyles();
     const tabs = options.reloadTabs === false ? 0 : await reloadMatching(synced.boost);
     return { boost: synced.boost, tabs, cssChanged: synced.cssChanged, jsChanged: synced.jsChanged };
   }
@@ -2101,11 +2440,16 @@ export function createEngine(host: Host) {
     setDir,
     resetDir,
     addZap,
+    unpick,
+    checkZaps,
+    zapCounts,
+    flushStyles,
     addRule,
     startPick,
     stopPick,
     endPick,
     pickerReady,
+    pickerAlive,
     sendZaps,
     pendingPick,
     onPickApplied,

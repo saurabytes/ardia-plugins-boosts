@@ -6,7 +6,16 @@ import { broadcast, message } from "ardia/extensions";
 import { activeChanged, closed, opened, updated } from "ardia/tabs";
 import { hostOf, isWebUrl, parseDeclarationLines, primaryBoostForUrl, type Rule, type Zap } from "./boosts.ts";
 import { engine, realHost } from "./instance.ts";
-import { TOPIC_PICK_APPLIED, TOPIC_PICK_DONE, TOPIC_PICK_FAILED, TOPIC_PICK_READY, TOPIC_PICKED } from "./picker.ts";
+import {
+  TOPIC_PICK_ALIVE,
+  TOPIC_PICK_APPLIED,
+  TOPIC_PICK_DONE,
+  TOPIC_PICK_FAILED,
+  TOPIC_PICK_READY,
+  TOPIC_PICKED,
+  TOPIC_UNPICK,
+  TOPIC_ZAP_COUNTS,
+} from "./picker.ts";
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -46,11 +55,10 @@ async function beginPick(mode: "zap" | "style"): Promise<void> {
   }
   const started = await engine.startPick(boost.id, mode, tab?.windowId);
   await showPanel(tab?.windowId);
+  const where = started.reloaded ? `Reloading ${started.host}` : `On ${started.host}`;
   await notify(
     mode === "zap" ? "Zap mode" : "Style an element",
-    mode === "zap"
-      ? `Reloading ${started.host} — click elements to hide them, then Done.`
-      : `Reloading ${started.host} — click an element to create a CSS rule.`,
+    mode === "zap" ? `${where} — click elements to hide them, then Done.` : `${where} — click an element to create a CSS rule.`,
   );
 }
 
@@ -188,6 +196,14 @@ async function handlePicked(payload: PickedPayload): Promise<void> {
   }
 }
 
+async function handleUnpick(): Promise<void> {
+  try {
+    await engine.unpick();
+  } catch (error) {
+    await notify("Boosts", errorText(error));
+  }
+}
+
 async function main(): Promise<void> {
   const result = await engine.init();
   if (result.problems.length > 0) {
@@ -217,7 +233,19 @@ async function main(): Promise<void> {
 
   message.on((event: { topic: string; payload: unknown }) => {
     if (event.topic === TOPIC_PICK_READY) {
-      engine.pickerReady();
+      engine.pickerReady((event.payload ?? {}) as { id?: string; href?: string; visible?: boolean });
+      return;
+    }
+    if (event.topic === TOPIC_PICK_ALIVE) {
+      engine.pickerAlive((event.payload ?? {}) as { request?: string; id?: string });
+      return;
+    }
+    if (event.topic === TOPIC_ZAP_COUNTS) {
+      engine.zapCounts((event.payload ?? {}) as { request?: string; counts?: Record<string, unknown> });
+      return;
+    }
+    if (event.topic === TOPIC_UNPICK) {
+      void handleUnpick();
       return;
     }
     if (event.topic === TOPIC_PICKED) {

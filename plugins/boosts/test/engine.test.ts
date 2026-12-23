@@ -20,6 +20,8 @@ function fakeHost() {
   const openedWindows: string[] = [];
   const focusedTabs: string[] = [];
   const closedTabs: string[] = [];
+  // Page scripts that would hear a broadcast; none unless a test says so.
+  const page = { connected: 0 };
   let nextHandle = 100;
   let nextWatch = 1;
   let nextTabId = 10;
@@ -195,7 +197,7 @@ function fakeHost() {
     },
     broadcast: (topic, payload) => {
       broadcasts.push({ topic, payload });
-      return 1;
+      return page.connected;
     },
     notify: async () => {},
     registerSlot: async (options) => {
@@ -228,11 +230,24 @@ function fakeHost() {
     focusedTabs,
     closedTabs,
     watched,
+    page,
     styleUpdates,
     tabs,
     setActiveTabIndex: (index: number) => {
       activeTabIndex = index;
     },
+  };
+}
+
+const boostScripts = (fake: ReturnType<typeof fakeHost>) => [...fake.scripts.keys()].filter((id) => id.startsWith("boost-"));
+const resident = "boosts-resident-0";
+
+// Without a resident picker a pick registers its own, as past the pattern cap.
+function noResident(fake: ReturnType<typeof fakeHost>): void {
+  const register = fake.host.registerScript;
+  fake.host.registerScript = (script) => {
+    if (script.id.startsWith("boosts-resident-")) throw new Error("no room");
+    return register(script);
   };
 }
 
@@ -260,7 +275,7 @@ test("enabling a boost registers style, script, and chrome tint; disabling remov
   });
   assert.deepEqual(enabled.errors, []);
   assert.equal(fake.styles.size, 1);
-  assert.equal(fake.scripts.size, 1);
+  assert.equal(boostScripts(fake).length, 1);
   assert.ok(fake.siteThemes.has("*.wikipedia.org"));
 
   await engine.upsert({ ...enabled.boost, enabled: false });
@@ -323,19 +338,21 @@ test("zaps and rules persist to boost.json and regenerate CSS", async () => {
   assert.match(style.css, /max-width: 720px/);
 });
 
-test("startPick registers the picker and reloads the active tab", async () => {
+test("startPick uses the resident picker and reloads the active tab when none answers", async () => {
   const fake = fakeHost();
   const engine = createEngine(fake.host);
   await engine.init();
   const boost = await engine.newBoostForUrl("https://www.wikipedia.org/wiki/Boost");
   const started = await engine.startPick(boost.id, "zap");
-  assert.equal(started.tabId, "tab-1");
-  assert.ok(fake.scripts.has("boosts-picker"));
+  assert.deepEqual(started, { tabId: "tab-1", host: "www.wikipedia.org", reloaded: true });
+  assert.deepEqual(fake.scripts.get(resident)?.matches, boost.matches);
+  assert.equal(fake.scripts.has("boosts-picker"), false);
   assert.deepEqual(fake.reloads, ["tab-1"]);
   engine.pickerReady();
-  assert.equal(fake.broadcasts[0].topic, "boosts:pick-start");
+  assert.ok(fake.broadcasts.some((entry) => entry.topic === "boosts:pick-start"));
   engine.stopPick();
-  assert.equal(fake.scripts.has("boosts-picker"), false);
+  assert.equal(fake.broadcasts.at(-1)!.topic, "boosts:pick-stop");
+  assert.ok(fake.scripts.has(resident));
 });
 
 test("kill switch unregisters everything until turned back off", async () => {
@@ -408,6 +425,7 @@ test("reloadBoost re-reads files from disk and refreshes matching tabs", async (
 
 test("startPick arms the pending pick for both entry paths", async () => {
   const fake = fakeHost();
+  noResident(fake);
   const engine = createEngine(fake.host);
   await engine.init();
   const boost = await engine.newBoostForUrl("https://www.wikipedia.org/wiki/Boost");
@@ -638,6 +656,7 @@ test("syncBoost pushes styles.css live via updateStyle without reloading tabs", 
   assert.equal(jsonSync.cssChanged, true);
   assert.equal(jsonSync.jsChanged, false);
   assert.equal(fake.reloads.length, 0);
+  engine.flushStyles();
   assert.match(fake.styles.get(`boost-${boost.id}-style`)?.css ?? "", /#f7f1e3/);
   assert.deepEqual(engine.lastLiveUpdate()?.files, ["boost.json"]);
 
@@ -739,6 +758,7 @@ test("ensureBoostFile creates missing file, preserves existing, and wraps exists
 
 test("startPick registers all boost match patterns and cleans up on reload failure", async () => {
   const fake = fakeHost();
+  noResident(fake);
   const engine = createEngine(fake.host);
   await engine.init();
   const boost = await engine.newBoostForUrl("https://www.wikipedia.org/wiki/Boost");
@@ -843,6 +863,7 @@ test("stopPick does not call unregisterScript when no picker is active", async (
     if (id === "boosts-picker") pickerUnregisterCalls += 1;
     return origUnregister(id);
   };
+  noResident(fake);
   const engine = createEngine(fake.host);
   await engine.init();
 
@@ -1531,7 +1552,7 @@ test("startPick reloads the tab only after Ardia has loaded the picker", async (
   await engine.init();
   const boost = await engine.newBoostForUrl("https://www.wikipedia.org/wiki/Boost");
   const starting = engine.startPick(boost.id, "zap");
-  assert.ok(fake.scripts.has("boosts-picker"));
+  assert.ok(fake.scripts.has(resident));
   await new Promise((resolve) => setTimeout(resolve, 5));
   assert.deepEqual(fake.reloads, []);
   ready!();
@@ -1557,7 +1578,7 @@ test("zapping several elements registers nothing until the pick ends", async () 
   assert.ok(engine.pendingPick());
   assert.deepEqual(fake.broadcasts.at(-1), {
     topic: "boosts:pick-applied",
-    payload: { mode: "zap", boostId: boost.id, selectors: [".old", ".one", ".two"] },
+    payload: { mode: "zap", boostId: boost.id, selectors: [".old", ".one", ".two"], added: 2 },
   });
   await engine.undo();
   assert.ok(engine.pendingPick());
@@ -1570,6 +1591,7 @@ test("zapping several elements registers nothing until the pick ends", async () 
 
 test("any other change ends the pick and applies at once", async () => {
   const fake = fakeHost();
+  noResident(fake);
   const engine = createEngine(fake.host);
   await engine.init();
   const boost = await engine.newBoostForUrl("https://www.wikipedia.org/wiki/Boost");
@@ -1633,17 +1655,318 @@ test("zaps go in a layer that is declared first on every zapped site", async () 
   const engine = createEngine(fake.host);
   await engine.init();
   const boost = await engine.newBoostForUrl("https://www.wikipedia.org/wiki/Boost");
-  assert.equal(fake.scripts.has("boosts-zap-layer-0"), false);
+  assert.equal(fake.scripts.has("boosts-layers-0"), false);
   await engine.edit(boost.id, { zaps: [zapOf(".one")] });
-  const script = fake.scripts.get("boosts-zap-layer-0")!;
+  const script = fake.scripts.get("boosts-layers-0")!;
   assert.deepEqual(script.matches, boost.matches);
   assert.equal(script.runAt, "document_start");
-  assert.match(script.code, /@layer ardia-boosts-zap;/);
+  assert.match(script.code, /@layer ardia-boosts-zap, ardia-boosts-rules;/);
   assert.match(fake.styles.get(`boost-${boost.id}-style`)!.css, /@layer ardia-boosts-zap \{\n\.one \{\n  display: none !important;/);
   await engine.setAllOff(true);
-  assert.equal(fake.scripts.has("boosts-zap-layer-0"), false);
+  assert.equal(fake.scripts.has("boosts-layers-0"), false);
   await engine.setAllOff(false);
-  assert.ok(fake.scripts.has("boosts-zap-layer-0"));
+  assert.ok(fake.scripts.has("boosts-layers-0"));
   await engine.remove(boost.id);
-  assert.equal(fake.scripts.has("boosts-zap-layer-0"), false);
+  assert.equal(fake.scripts.has("boosts-layers-0"), false);
+});
+
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+const topics = (fake: ReturnType<typeof fakeHost>) => fake.broadcasts.map((entry) => entry.topic);
+const lastPayload = <T>(fake: ReturnType<typeof fakeHost>, topic: string) =>
+  [...fake.broadcasts].reverse().find((entry) => entry.topic === topic)?.payload as T;
+
+async function wikipediaBoost(fake = fakeHost()) {
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const boost = await engine.newBoostForUrl("https://www.wikipedia.org/wiki/Boost");
+  return { fake, engine, boost };
+}
+
+test("unpick takes back only this pick's zaps, newest first, without registering", async () => {
+  const { fake, engine, boost } = await wikipediaBoost();
+  await engine.edit(boost.id, { zaps: [zapOf(".old")] });
+  await engine.startPick(boost.id, "zap");
+  let registrations = 0;
+  const count = <A extends unknown[], R>(fn: (...args: A) => R) => (...args: A): R => {
+    registrations += 1;
+    return fn(...args);
+  };
+  fake.host.registerStyle = count(fake.host.registerStyle);
+  fake.host.updateStyle = count(fake.host.updateStyle!);
+  fake.host.registerScript = count(fake.host.registerScript);
+  fake.host.unregisterScript = count(fake.host.unregisterScript);
+  await engine.addZap(boost.id, zapOf(".one"));
+  await engine.addZap(boost.id, zapOf(".two"));
+  assert.equal((await engine.unpick())?.selector, ".two");
+  assert.deepEqual(lastPayload(fake, "boosts:pick-applied"), {
+    mode: "zap",
+    boostId: boost.id,
+    selectors: [".old", ".one"],
+    added: 1,
+    restored: ".two",
+  });
+  assert.equal((await engine.unpick())?.selector, ".one");
+  assert.equal(await engine.unpick(), null);
+  assert.deepEqual(engine.get(boost.id)!.zaps.map((zap) => zap.selector), [".old"]);
+  assert.equal(registrations, 0);
+  assert.ok(engine.pendingPick());
+  engine.endPick();
+  // Back where it started, so there is nothing to apply.
+  assert.equal(registrations, 0);
+  // It is recorded as an ordinary change.
+  await engine.undo();
+  assert.deepEqual(engine.get(boost.id)!.zaps.map((zap) => zap.selector), [".old", ".one"]);
+});
+
+test("restoring from the panel tells the picker even when nothing else differs, and older zaps end the pick", async () => {
+  const { fake, engine, boost } = await wikipediaBoost();
+  await engine.edit(boost.id, { zaps: [zapOf(".old")] });
+  await engine.startPick(boost.id, "zap");
+  await engine.addZap(boost.id, zapOf(".one"));
+  await engine.edit(boost.id, { zaps: [zapOf(".old")] });
+  assert.deepEqual(lastPayload<{ selectors: string[] }>(fake, "boosts:pick-applied").selectors, [".old"]);
+  assert.ok(engine.pendingPick());
+  await engine.edit(boost.id, { zaps: [] });
+  assert.equal(engine.pendingPick(), null);
+  assert.equal(fake.styles.has(`boost-${boost.id}-style`), false);
+});
+
+test("element rules get the layer script on their sites", async () => {
+  const { fake, engine, boost } = await wikipediaBoost();
+  await engine.addRule(boost.id, { selector: ".card", candidates: [".card"], declarations: ["color: red !important;"], label: "card" });
+  assert.deepEqual(fake.scripts.get("boosts-layers-0")?.matches, boost.matches);
+  await engine.edit(boost.id, { rules: [] });
+  assert.equal(fake.scripts.has("boosts-layers-0"), false);
+});
+
+test("quick style edits are coalesced, capped, and keep the last value", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 10_000 });
+  const { fake, engine, boost } = await wikipediaBoost();
+  const id = `boost-${boost.id}-style`;
+  await engine.edit(boost.id, { css: "a { order: 0 }" });
+  assert.equal(fake.styleUpdates.length, 0);
+  for (let i = 1; i <= 8; i++) await engine.edit(boost.id, { css: `a { order: ${i} }` });
+  // The first goes at once, the rest wait for a pause.
+  assert.equal(fake.styleUpdates.length, 1);
+  t.mock.timers.tick(200);
+  assert.equal(fake.styleUpdates.length, 2);
+  assert.match(fake.styles.get(id)!.css, /order: 8/);
+
+  // A drag that never pauses still shows.
+  t.mock.timers.tick(1000);
+  fake.styleUpdates.length = 0;
+  for (let i = 0; i < 30; i++) {
+    await engine.edit(boost.id, { css: `b { order: ${i} }` });
+    t.mock.timers.tick(100);
+  }
+  assert.ok(fake.styleUpdates.length >= 4 && fake.styleUpdates.length <= 6, `${fake.styleUpdates.length}`);
+  t.mock.timers.tick(200);
+  assert.match(fake.styles.get(id)!.css, /order: 29/);
+});
+
+test("a waiting style is flushed by a pick and dropped by disable, delete and all off", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 10_000 });
+  const { fake, engine, boost } = await wikipediaBoost();
+  const id = `boost-${boost.id}-style`;
+  const waiting = async (value: number) => {
+    await engine.edit(boost.id, { enabled: true, css: `a { order: ${value}0 }` });
+    await engine.edit(boost.id, { css: `a { order: ${value}1 }` });
+    await engine.edit(boost.id, { css: `a { order: ${value}2 }` });
+    assert.doesNotMatch(fake.styles.get(id)!.css, new RegExp(`order: ${value}2`));
+  };
+  await waiting(1);
+  // The flush reloads the extension, so no live picker is asked for.
+  fake.page.connected = 1;
+  const asked = topics(fake).length;
+  assert.equal((await engine.startPick(boost.id, "zap")).reloaded, true);
+  assert.match(fake.styles.get(id)!.css, /order: 12/);
+  assert.equal(topics(fake).slice(asked).includes("boosts:pick-probe"), false);
+  engine.stopPick();
+
+  for (const [value, stop] of [
+    [2, () => engine.edit(boost.id, { enabled: false })],
+    [3, () => engine.setAllOff(true)],
+    [4, () => engine.remove(boost.id)],
+  ] as const) {
+    await waiting(value);
+    await stop();
+    t.mock.timers.tick(2000);
+    assert.equal(fake.styles.has(id), false, `case ${value}`);
+    if (value === 3) await engine.setAllOff(false);
+    t.mock.timers.tick(2000);
+  }
+});
+
+test("an unknown style id falls back to registering it, also for a waiting update", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 10_000 });
+  const { fake, engine, boost } = await wikipediaBoost();
+  const id = `boost-${boost.id}-style`;
+  for (const value of [0, 1, 2]) await engine.edit(boost.id, { css: `a { order: ${value} }` });
+  fake.styles.delete(id);
+  t.mock.timers.tick(200);
+  assert.match(fake.styles.get(id)!.css, /order: 2/);
+});
+
+test("an unchanged script is not registered again", async () => {
+  const fake = fakeHost();
+  const registered: string[] = [];
+  const register = fake.host.registerScript;
+  fake.host.registerScript = (script) => {
+    registered.push(script.id);
+    return register(script);
+  };
+  const { engine, boost } = await wikipediaBoost(fake);
+  const script = `boost-${boost.id}-script`;
+  const count = (id: string) => registered.filter((entry) => entry === id).length;
+  await engine.edit(boost.id, { js: "boost.send('a')" });
+  await engine.edit(boost.id, { scale: 120 });
+  await engine.edit(boost.id, { scale: 130 });
+  assert.equal(count(script), 1);
+  assert.equal(count("boosts-resident-0"), 1);
+  await engine.edit(boost.id, { world: "MAIN" });
+  await engine.edit(boost.id, { js: "boost.send('b')" });
+  assert.equal(count(script), 3);
+});
+
+test("edits with one merge key make one undo step", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 10_000 });
+  const { engine, boost } = await wikipediaBoost();
+  const scale = (value: number, merge?: string) => engine.edit(boost.id, { scale: value }, merge ? { merge } : {});
+  const now = () => engine.get(boost.id)!.scale;
+  await scale(105, "scale");
+  t.mock.timers.tick(1400);
+  await scale(110, "scale");
+  t.mock.timers.tick(1400);
+  await scale(115, "scale");
+  t.mock.timers.tick(1600);
+  await scale(120, "scale");
+  await engine.undo();
+  assert.equal(now(), 115);
+  await engine.undo();
+  assert.equal(now(), 100);
+  await engine.redo();
+  assert.equal(now(), 115);
+  // Undo, redo and other changes all break the run.
+  await scale(125, "scale");
+  await scale(130, "hue");
+  await scale(135);
+  await scale(140, "hue");
+  await engine.undo();
+  assert.equal(now(), 135);
+  await engine.undo();
+  assert.equal(now(), 130);
+  await engine.undo();
+  assert.equal(now(), 125);
+  await engine.undo();
+  assert.equal(now(), 115);
+});
+
+test("resident pickers follow the enabled boosts' sites, two scripts at most", async () => {
+  const { fake, engine, boost } = await wikipediaBoost();
+  assert.deepEqual(fake.scripts.get("boosts-resident-0")?.matches, boost.matches);
+  await engine.setAllOff(true);
+  assert.equal(fake.scripts.has("boosts-resident-0"), false);
+  await engine.setAllOff(false);
+  assert.ok(fake.scripts.has("boosts-resident-0"));
+  await engine.edit(boost.id, { enabled: false });
+  assert.equal(fake.scripts.has("boosts-resident-0"), false);
+  await engine.edit(boost.id, { enabled: true });
+  for (let n = 0; n < 9; n++) {
+    await engine.upsert({
+      ...boost,
+      id: `many-${n}`,
+      name: `Many ${n}`,
+      matches: Array.from({ length: 8 }, (_, i) => `*://site${n}-${i}.example.com/*`),
+    });
+  }
+  const resident = [...fake.scripts.values()].filter((script) => script.id.startsWith("boosts-resident-"));
+  assert.deepEqual(resident.map((script) => script.matches.length), [32, 32]);
+  // A boost past the cap registers a picker of its own.
+  await engine.edit(boost.id, { matches: ["*://www.wikipedia.org/*"] });
+  assert.equal(
+    [...fake.scripts.values()].some((script) => script.id.startsWith("boosts-resident-") && script.matches.includes("*://www.wikipedia.org/*")),
+    false,
+  );
+  await engine.startPick(boost.id, "zap");
+  assert.ok(fake.scripts.has("boosts-picker"));
+  engine.stopPick();
+});
+
+test("a live resident picker starts the pick without a reload, again and again", async () => {
+  const { fake, engine, boost } = await wikipediaBoost();
+  fake.page.connected = 1;
+  let changes = 0;
+  const register = fake.host.registerScript;
+  fake.host.registerScript = (script) => {
+    changes += 1;
+    return register(script);
+  };
+  fake.host.unregisterScript = () => {
+    changes += 1;
+    return true;
+  };
+  for (const round of [1, 2]) {
+    const starting = engine.startPick(boost.id, "zap");
+    await tick();
+    const probe = lastPayload<{ request: string; url: string }>(fake, "boosts:pick-probe");
+    assert.equal(probe.url, "https://www.wikipedia.org/wiki/Boost");
+    engine.pickerAlive({ request: "stale", id: "other" });
+    engine.pickerAlive({ request: probe.request, id: `page-${round}` });
+    engine.pickerAlive({ request: probe.request, id: "second-tab" });
+    assert.deepEqual(await starting, { tabId: "tab-1", host: "www.wikipedia.org", reloaded: false });
+    assert.equal(lastPayload<{ to: string }>(fake, "boosts:pick-start").to, `page-${round}`);
+    engine.stopPick();
+  }
+  assert.equal(topics(fake).filter((topic) => topic === "boosts:pick-start").length, 2);
+  assert.deepEqual(fake.reloads, []);
+  assert.equal(changes, 0);
+});
+
+test("no answer to the probe reloads the tab, and only that tab's page is started", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { fake, engine, boost } = await wikipediaBoost();
+  fake.page.connected = 3;
+  const starting = engine.startPick(boost.id, "zap");
+  await tick();
+  assert.deepEqual(fake.reloads, []);
+  t.mock.timers.tick(400);
+  assert.equal((await starting).reloaded, true);
+  assert.deepEqual(fake.reloads, ["tab-1"]);
+  const href = "https://www.wikipedia.org/wiki/Boost";
+  const starts = () => fake.broadcasts.filter((entry) => entry.topic === "boosts:pick-start").map((entry) => entry.payload);
+  engine.pickerReady({ id: "other-page", href: "https://www.wikipedia.org/wiki/Other", visible: true });
+  engine.pickerReady({ id: "background", href, visible: false });
+  assert.deepEqual(starts(), []);
+  engine.pickerReady({ id: "target", href: `${href}#History`, visible: true });
+  // Its second announcement is ignored.
+  engine.pickerReady({ id: "target", href: `${href}#History`, visible: true });
+  assert.deepEqual(starts(), [{ mode: "zap", url: `${href}#History`, to: "target" }]);
+  // Loaded, so no retry. A reload by the user gets a new page, which starts.
+  t.mock.timers.tick(20000);
+  assert.equal(fake.reloads.length, 1);
+  engine.pickerReady({ id: "reloaded", href, visible: true });
+  assert.equal(starts().length, 2);
+  engine.stopPick();
+});
+
+test("checkZaps returns each call its own counts, or null when no page answers", async (t) => {
+  const { fake, engine, boost } = await wikipediaBoost();
+  const url = "https://www.wikipedia.org/wiki/Boost";
+  assert.deepEqual(await engine.checkZaps(boost.id, url), {});
+  assert.equal(await engine.checkZaps("missing", url), null);
+  await engine.edit(boost.id, { zaps: [zapOf(".one"), { ...zapOf("#two"), relatedSelector: ".related", useRelated: true }] });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const first = engine.checkZaps(boost.id, url);
+  const second = engine.checkZaps(boost.id, url);
+  const sent = fake.broadcasts.filter((entry) => entry.topic === "boosts:zap-check").map((entry) => entry.payload as { request: string; url: string; selectors: string[] });
+  assert.deepEqual(sent[0].selectors, [".one", ".related"]);
+  assert.equal(sent[0].url, url);
+  assert.notEqual(sent[0].request, sent[1].request);
+  engine.zapCounts({ request: sent[1].request, counts: { ".one": 2 } });
+  engine.zapCounts({ request: sent[0].request, counts: { ".one": 1, ".related": 4, ".extra": 9 } });
+  assert.deepEqual(await second, { ".one": 2, ".related": 0 });
+  assert.deepEqual(await first, { ".one": 1, ".related": 4 });
+  const silent = engine.checkZaps(boost.id, url);
+  t.mock.timers.tick(500);
+  assert.equal(await silent, null);
 });
