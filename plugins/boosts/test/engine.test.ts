@@ -1982,7 +1982,7 @@ test("the page is only wrapped on Ardia versions that keep it", () => {
 
 function wrapHost(version = "0.2.53-nightly.8") {
   const fake = fakeHost();
-  fake.storage.set("boosts.settings.v1", { panel: "window" });
+  fake.storage.set("boosts.settings.v1", { panel: "tab" });
   fake.host.ardiaVersion = async () => version;
   fake.tabs.push({ id: "tab-3", windowId: "win-2", profile: "default", url: "https://example.org/", title: "Org", favicon: null, active: true });
   const mounts = () => [...fake.slots.values()].map((slot) => `${slot.slot}:${slot.mode}:${slot.key}`);
@@ -1995,71 +1995,103 @@ function wrapHost(version = "0.2.53-nightly.8") {
   return { fake, mounts, show };
 }
 
-test("the window style wraps the page in one window and follows its tabs", async () => {
+test("each tab opens, keeps, and closes its own panel", async () => {
   const { fake, mounts, show } = wrapHost();
   const engine = createEngine(fake.host);
   await engine.init();
-  assert.equal(engine.panelStyle(), "window");
-  assert.equal(await engine.togglePanel("win-1"), true);
+  assert.equal(engine.panelStyle(), "tab");
+  assert.equal(await engine.togglePanel(), true);
   assert.deepEqual(mounts(), ["content.root:wrap:tab-1"]);
   assert.equal(fake.docks.size + fake.splits.size + fake.closedTabs.length, 0);
-  const first = [...fake.slots.values()][0].props as { mode: string; windowId: string; mountId: number };
-  assert.equal(first.mode, "window");
-  assert.equal(first.windowId, "win-1");
-  assert.equal(engine.isMountLive(first.mountId), true);
+  const [handle, slot] = [...fake.slots.entries()][0];
+  const first = slot.props as { mode: string; windowId: string; tabId: string; mountId: number };
+  assert.deepEqual([first.mode, first.windowId, first.tabId], ["tab", "win-1", "tab-1"]);
 
+  // Switching tabs opens nothing and leaves the first panel mounted as it was.
   await show(engine, "tab-2");
-  assert.deepEqual(mounts(), ["content.root:wrap:tab-2"]);
-  assert.equal(engine.isMountLive(first.mountId), false);
+  assert.deepEqual([...fake.slots.keys()], [handle]);
+  assert.equal(engine.isMountLive(first.mountId), true);
+  assert.equal(await engine.togglePanel(), true);
+  assert.deepEqual(mounts(), ["content.root:wrap:tab-1", "content.root:wrap:tab-2"]);
+  await show(engine, "tab-1");
+  assert.equal(fake.slots.size, 2);
+  assert.ok(fake.slots.has(handle));
 
-  // Another window opens and closes its own without touching this one.
-  await engine.openPanel("win-2");
-  assert.deepEqual(mounts().sort(), ["content.root:wrap:tab-2", "content.root:wrap:tab-3"]);
-  assert.equal(await engine.togglePanel("win-2"), false);
-  assert.deepEqual(mounts(), ["content.root:wrap:tab-2"]);
-
-  // The side changes in place.
+  // Opening where there is one already, or changing sides, mounts nothing new.
   const before = [...fake.slots.keys()];
+  assert.equal(await engine.openPanel("win-1"), true);
   assert.equal(await engine.setSidebarSide("left", "win-1"), true);
   assert.deepEqual([...fake.slots.keys()], before);
 
-  // Closing the tab moves the panel to the next one; the last one ends it.
-  await fake.host.closeTab!("tab-2");
-  await show(engine, "tab-1");
-  assert.deepEqual(mounts(), ["content.root:wrap:tab-1"]);
-  await fake.host.closeTab!("tab-1");
+  // The shortcut and the Close button each close one tab's panel.
+  assert.equal(await engine.togglePanel(), false);
+  assert.deepEqual(mounts(), ["content.root:wrap:tab-2"]);
+  assert.equal(engine.isMountLive(first.mountId), false);
+  await engine.openPanel("win-2");
+  const second = [...fake.slots.values()][0].props as { mountId: number };
+  assert.equal(await engine.closePanel("win-1", second.mountId), true);
+  assert.deepEqual(mounts(), ["content.root:wrap:tab-3"]);
+
+  // Closing a tab ends its panel.
+  await fake.host.closeTab!("tab-3");
   await engine.syncWindowPanels({ checkClosed: true });
   assert.deepEqual(mounts(), []);
   assert.equal(engine.panelOpen(), false);
 });
 
-test("the window style stays put between the panes of one split", async () => {
-  const { fake, mounts, show } = wrapHost();
+test("a tab's panel goes with the tab to another window", async () => {
+  const { fake, mounts } = wrapHost();
   const engine = createEngine(fake.host);
   await engine.init();
   await engine.openPanel("win-1");
-  await fake.host.createSplit!(["tab-1", "tab-2"]);
-  await show(engine, "tab-2");
+  fake.tabs[0].windowId = "win-2";
+  await engine.syncWindowPanels({ checkClosed: true });
   assert.deepEqual(mounts(), ["content.root:wrap:tab-1"]);
+  assert.deepEqual(engine.openWindowIds(), ["win-2"]);
 });
 
-test("a move that fails keeps the window panel on its tab", async () => {
+test("a tab's panel picks and pops out for its own tab, not the active one", async () => {
+  const { fake, mounts, show } = wrapHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const boost = await engine.newBoostForUrl("https://www.wikipedia.org/");
+  await engine.openPanel("win-1");
+  await show(engine, "tab-2");
+  await engine.openPanel("win-1");
+  assert.equal((await engine.startPick(boost.id, "zap", "win-1", "tab-1")).tabId, "tab-1");
+  engine.endPick();
+  assert.equal(await engine.popOut("win-1", "tab-1"), true);
+  assert.equal(engine.isPopped("win-1"), true);
+  assert.deepEqual(mounts().filter((mount) => mount.startsWith("content")), ["content.root:wrap:tab-2"]);
+  // Docking puts it back in the tab it came from.
+  assert.equal(await engine.dockBack("win-1"), true);
+  assert.equal(engine.isPopped("win-1"), false);
+  assert.deepEqual(mounts(), ["content.root:wrap:tab-2", "content.root:wrap:tab-1"]);
+});
+
+test("a panel that cannot open in a tab leaves the others alone", async () => {
   const { fake, mounts, show } = wrapHost();
   const engine = createEngine(fake.host);
   await engine.init();
   await engine.openPanel("win-1");
-  const { registerSlot } = fake.host;
+  await show(engine, "tab-2");
   fake.host.registerSlot = async () => {
     throw new Error("no");
   };
-  await show(engine, "tab-2");
+  assert.equal(await engine.openPanel("win-1"), false);
+  assert.match(engine.lastPanelError(), /Could not open/);
   assert.deepEqual(mounts(), ["content.root:wrap:tab-1"]);
-  fake.host.registerSlot = registerSlot;
-  await engine.syncWindowPanels();
-  assert.deepEqual(mounts(), ["content.root:wrap:tab-2"]);
 });
 
-test("the panel moves between the window style and every other place", async () => {
+test("the panel style saved by 0.1.31 still opens beside the page", async () => {
+  const { fake } = wrapHost();
+  fake.storage.set("boosts.settings.v1", { panel: "window" });
+  const engine = createEngine(fake.host);
+  await engine.init();
+  assert.equal(engine.panelStyle(), "tab");
+});
+
+test("the panel moves between the tab style and every other place", async () => {
   const { fake, mounts } = wrapHost();
   const engine = createEngine(fake.host);
   await engine.init();
@@ -2069,14 +2101,14 @@ test("the panel moves between the window style and every other place", async () 
   assert.equal(await engine.setPanelStyle("split", "win-1"), true);
   assert.equal(fake.splits.size, 1);
   assert.equal(mounts().filter((mount) => mount.startsWith("content.root")).length, 0);
-  assert.equal(await engine.setPanelStyle("window", "win-1"), true);
+  assert.equal(await engine.setPanelStyle("tab", "win-1"), true);
   assert.equal(fake.splits.size, 0);
   assert.deepEqual(mounts(), ["content.root:wrap:tab-1"]);
 
   assert.equal(await engine.setPanelStyle("dock", "win-1"), true);
   assert.equal(fake.docks.size, 1);
   assert.deepEqual(mounts(), []);
-  assert.equal(await engine.setPanelStyle("window", "win-1"), true);
+  assert.equal(await engine.setPanelStyle("tab", "win-1"), true);
   assert.equal(fake.docks.size, 0);
   assert.deepEqual(mounts(), ["content.root:wrap:tab-1"]);
 
@@ -2088,7 +2120,7 @@ test("the panel moves between the window style and every other place", async () 
   assert.deepEqual(mounts(), ["content.root:wrap:tab-1"]);
 });
 
-test("an older Ardia falls back to the dock and refuses the window style", async () => {
+test("an older Ardia falls back to the dock and refuses the tab style", async () => {
   for (const version of ["0.2.53-nightly.7", ""]) {
     const { fake, mounts } = wrapHost(version);
     const engine = createEngine(fake.host);
@@ -2097,16 +2129,16 @@ test("an older Ardia falls back to the dock and refuses the window style", async
     assert.equal(engine.panelStyle(), "dock");
     await engine.openPanel("win-1");
     assert.equal(fake.docks.size, 1);
-    assert.equal(await engine.setPanelStyle("window", "win-1"), false);
+    assert.equal(await engine.setPanelStyle("tab", "win-1"), false);
     assert.match(engine.lastPanelError(), /nightly\.8/);
     assert.equal(fake.docks.size, 1);
     assert.deepEqual(mounts(), []);
     // The choice is kept for when Ardia is updated.
-    assert.equal(engine.settings().panel, "window");
+    assert.equal(engine.settings().panel, "tab");
   }
 });
 
-test("the window panel's width is saved and kept within limits", async () => {
+test("the tab panels' width is saved and kept within limits", async () => {
   const { fake } = wrapHost();
   const engine = createEngine(fake.host);
   await engine.init();

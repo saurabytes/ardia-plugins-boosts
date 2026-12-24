@@ -153,9 +153,14 @@ export interface Host {
 }
 
 // How the panel opens: in Ardia's own dock (the default), which every window
-// shows; beside the page inside one window ("window"); or as a split pane
-// beside the page, one per window.
-export type PanelStyle = "dock" | "window" | "split";
+// shows; beside the page of one tab ("tab"), where every tab opens its own; or
+// as a split pane beside the page, one per window.
+export type PanelStyle = "dock" | "tab" | "split";
+
+// What a tab's own panel is tracked by. The others go by their window id.
+export function tabPanelKey(tabId: string): string {
+  return `tab:${tabId}`;
+}
 
 // Before this version a page wrapped by a plugin went blank after a click in
 // the plugin's part (ardia-browser/ardia#13680).
@@ -184,7 +189,7 @@ export interface Settings {
   seeded?: boolean;
   sidebarSide?: "left" | "right";
   panel?: PanelStyle;
-  // Width of the "window" style's panel. Ardia sizes the other two.
+  // Width of the "tab" style's panels. Ardia sizes the other two.
   panelWidth?: number;
 }
 
@@ -298,13 +303,15 @@ export function createEngine(host: Host) {
     targetTabId: string;
     side: "left" | "right";
     popped: boolean;
-    // Drawn around the page of targetTabId instead of in a tab of its own.
+    // Drawn around the page of targetTabId, for that tab only, instead of in a
+    // tab of its own.
     inline?: boolean;
     // Whether Ardia has ever reported this tab / window. A pop-out that was
     // never reported cannot be declared closed just because it is not listed.
     tabSeen: boolean;
     windowSeen: boolean;
   }
+  // By window id, plus one entry per tab that has its own panel.
   const windowPanels = new Map<string, WindowPanel>();
   const liveMounts = new Map<number, WindowPanel>();
   // Ardia's own dock, used by the "dock" style only. It belongs to the whole
@@ -408,6 +415,10 @@ export function createEngine(host: Host) {
     return tabs.find((t) => t.active && !isBoostsPageUrl(t.url)) ?? tabs.find((t) => !isBoostsPageUrl(t.url)) ?? null;
   }
 
+  function tabById(tabId: string): TabLike | null {
+    return host.listTabs().find((tab) => tab.id === tabId) ?? null;
+  }
+
   function resolveWindowKey(windowId?: string): string {
     if (windowId && windowId.trim()) return windowId;
     const direct = host.activeTab();
@@ -430,15 +441,24 @@ export function createEngine(host: Host) {
     return false;
   }
 
+  function panelKey(entry: WindowPanel): string {
+    return entry.inline ? tabPanelKey(entry.targetTabId) : entry.windowId;
+  }
+
+  function tabPanel(tab: TabLike | null): WindowPanel | undefined {
+    return tab ? windowPanels.get(tabPanelKey(tab.id)) : undefined;
+  }
+
   function trackPanel(entry: WindowPanel): void {
-    windowPanels.set(entry.windowId, entry);
+    windowPanels.set(panelKey(entry), entry);
     liveMounts.set(entry.mountId, entry);
   }
 
   function forgetPanel(entry: WindowPanel): void {
     liveMounts.delete(entry.mountId);
-    if (windowPanels.get(entry.windowId)?.mountId === entry.mountId) windowPanels.delete(entry.windowId);
-    if (!windowPanels.has(entry.windowId)) watchedBoosts.delete(entry.windowId);
+    const key = panelKey(entry);
+    if (windowPanels.get(key)?.mountId === entry.mountId) windowPanels.delete(key);
+    if (!windowPanels.has(key)) watchedBoosts.delete(key);
     void syncSubWatches();
   }
 
@@ -463,7 +483,12 @@ export function createEngine(host: Host) {
   // counts as closed once something that used to report it stops doing so.
   async function isEntryAlive(entry: WindowPanel): Promise<boolean> {
     const tabs = host.listTabs();
-    if (entry.inline) return tabs.some((t) => windowKeyOf(t) === entry.windowId);
+    if (entry.inline) {
+      const tab = tabs.find((t) => t.id === entry.targetTabId);
+      // The tab may have been dragged to another window.
+      if (tab) entry.windowId = windowKeyOf(tab);
+      return tab !== undefined;
+    }
     if (!entry.panelTabId) {
       entry.panelTabId = tabs.find((t) => t.url.toLowerCase() === entry.pageUrl.toLowerCase())?.id ?? "";
     }
@@ -600,18 +625,13 @@ export function createEngine(host: Host) {
     }
   }
 
-  // Draws the panel beside the page by wrapping the active tab's page area.
-  // Ardia ties a wrapper to one tab, so the panel is mounted again for the tab
-  // the window switches to.
-  async function openInlineUnlocked(wKey: string, targetTab: TabLike, side: "left" | "right"): Promise<boolean> {
+  // Draws the panel beside the page by wrapping one tab's page area. Ardia keeps
+  // the wrapper, and the panel's state, while that tab is in the background, so
+  // coming back to it never changes the page's width.
+  async function openTabPanelUnlocked(wKey: string, targetTab: TabLike, side: "left" | "right"): Promise<boolean> {
     if (!canWrapPage) return failPanel(`This panel style needs Ardia ${PAGE_WRAP_VERSION} or later.`);
-    const existing = windowPanels.get(wKey);
-    const alive = existing ? await isEntryAlive(existing) : false;
-    if (existing && alive && existing.inline && existing.targetTabId === targetTab.id) {
-      existing.side = side;
-      return true;
-    }
-    if (existing && !alive && !(await disposePanelEntry(existing))) return false;
+    const replaced = windowPanels.get(wKey);
+    if (tabPanel(targetTab)) return replaced ? disposePanelEntry(replaced) : true;
     const mountId = ++nextMountId;
     openingMounts.add(mountId);
     let entry: WindowPanel;
@@ -622,7 +642,7 @@ export function createEngine(host: Host) {
         mode: "wrap",
         view: "src/panel.tsx",
         export: "default",
-        props: { mode: "window", windowId: wKey, mountId },
+        props: { mode: "tab", windowId: wKey, tabId: targetTab.id, mountId },
       });
       entry = {
         mountId,
@@ -643,21 +663,7 @@ export function createEngine(host: Host) {
     } finally {
       openingMounts.delete(mountId);
     }
-    return existing && alive ? finishReplacing(existing, entry) : true;
-  }
-
-  // Keeps a window's inline panel with the tab that window shows. Moving
-  // between the panes of one split leaves it where it is.
-  async function followTab(entry: WindowPanel): Promise<void> {
-    const targetTab = resolveTargetTab(entry.windowId);
-    if (!targetTab || targetTab.id === entry.targetTabId || windowKeyOf(targetTab) !== entry.windowId) return;
-    try {
-      const split = (await windowSplits(entry.windowId)).find((s) => s.tabs.includes(targetTab.id));
-      if (split?.tabs.includes(entry.targetTabId)) return;
-    } catch {
-      // Without the split list, follow the tab.
-    }
-    await openInlineUnlocked(entry.windowId, targetTab, entry.side);
+    return replaced ? finishReplacing(replaced, entry) : true;
   }
 
   // The other panels are Ardia pages of their own: a split pane beside the tab,
@@ -665,14 +671,14 @@ export function createEngine(host: Host) {
   async function openSplitPanelUnlocked(wKey: string, targetTab: TabLike, side: "left" | "right"): Promise<boolean> {
     const existing = windowPanels.get(wKey);
     const alive = existing ? await isEntryAlive(existing) : false;
-    if (existing && alive && !existing.popped && !existing.inline && existing.targetTabId === targetTab.id && existing.side === side) {
+    if (existing && alive && !existing.popped && existing.targetTabId === targetTab.id && existing.side === side) {
       return true;
     }
     if (!(await hasRoomForPanel(wKey, targetTab.id, existing?.panelTabId ?? ""))) {
       return openPopoutUnlocked(wKey, targetTab);
     }
     // Reuse the pane when switching sides or moving to another tab.
-    if (existing && alive && !existing.popped && !existing.inline) {
+    if (existing && alive && !existing.popped) {
       try {
         await pairSplitForTab(wKey, existing.panelTabId, targetTab.id, side);
         existing.targetTabId = targetTab.id;
@@ -682,8 +688,8 @@ export function createEngine(host: Host) {
         // Fall through to a fresh pane.
       }
     }
-    // A pop-out or inline panel stays open until its replacement is ready.
-    const replaced = existing && alive && (existing.popped || existing.inline) ? existing : null;
+    // A pop-out stays open until its replacement is ready.
+    const replaced = existing && alive && existing.popped ? existing : null;
     if (existing && !replaced && !(await disposePanelEntry(existing))) return false;
     if (!host.newTab || !host.createSplit) return failPanel("This Ardia build has no split view support.");
 
@@ -845,7 +851,7 @@ export function createEngine(host: Host) {
   }
 
   function panelStyle(): PanelStyle {
-    if (settings.panel === "window" && canWrapPage) return "window";
+    if (settings.panel === "tab" && canWrapPage) return "tab";
     return settings.panel === "split" ? "split" : "dock";
   }
 
@@ -875,15 +881,15 @@ export function createEngine(host: Host) {
       if (style === panelStyle()) return true;
       const wKey = resolveWindowKey(windowId);
       const moved = await withSetting("panel", style, async () => {
-        if (style === "window" && !canWrapPage) return failPanel(`This panel style needs Ardia ${PAGE_WRAP_VERSION} or later.`);
+        if (style === "tab" && !canWrapPage) return failPanel(`This panel style needs Ardia ${PAGE_WRAP_VERSION} or later.`);
         if (style !== "dock" && nativeDock) return replaceDock(wKey, () => besideUnlocked(wKey));
-        const here = windowPanels.get(wKey);
+        const here = windowPanels.get(wKey) ?? tabPanel(resolveTargetTab(wKey));
         return !here || here.popped || dockUnlocked(wKey);
       });
       if (!moved) return false;
       let ok = true;
       for (const entry of [...windowPanels.values()]) {
-        const fits = entry.popped || (style !== "dock" && Boolean(entry.inline) === (style === "window"));
+        const fits = entry.popped || (style !== "dock" && Boolean(entry.inline) === (style === "tab"));
         if (!fits && !(await disposePanelEntry(entry))) ok = false;
       }
       return ok;
@@ -903,12 +909,12 @@ export function createEngine(host: Host) {
     return panelStyle() === "dock" ? openDockUnlocked() : besideUnlocked(windowId);
   }
 
-  // Opens this window's own panel, inline or as a split pane.
+  // Opens a panel for the current tab only, or this window's split pane.
   function besideUnlocked(windowId?: string): Promise<boolean> {
     const targetTab = resolveTargetTab(windowId);
     if (!targetTab) return Promise.resolve(failPanel("Open a tab in this window first, then open Boosts."));
     const wKey = windowId && windowId.trim() ? windowId : windowKeyOf(targetTab);
-    return (panelStyle() === "window" ? openInlineUnlocked : openSplitPanelUnlocked)(wKey, targetTab, sidebarSide());
+    return (panelStyle() === "tab" ? openTabPanelUnlocked : openSplitPanelUnlocked)(wKey, targetTab, sidebarSide());
   }
 
   // Makes sure a panel is showing. A pop-out already does that job, so it is
@@ -926,11 +932,14 @@ export function createEngine(host: Host) {
     return panelAction(() => dockUnlocked(windowId));
   }
 
-  function popOut(windowId?: string): Promise<boolean> {
-    return panelAction(() => {
-      const targetTab = resolveTargetTab(windowId);
+  // With a tabId, the pop-out takes the place of that tab's own panel.
+  function popOut(windowId?: string, tabId?: string): Promise<boolean> {
+    return panelAction(async () => {
+      const targetTab = tabId === undefined ? resolveTargetTab(windowId) : tabById(tabId);
       const wKey = windowId && windowId.trim() ? windowId : windowKeyOf(targetTab);
-      return replaceDock(wKey, () => openPopoutUnlocked(wKey, targetTab));
+      if (!(await replaceDock(wKey, () => openPopoutUnlocked(wKey, targetTab)))) return false;
+      const own = tabPanel(targetTab);
+      return own ? disposePanelEntry(own) : true;
     });
   }
 
@@ -950,8 +959,11 @@ export function createEngine(host: Host) {
           }
         }
       }
-      const byWindow = windowPanels.get(resolveWindowKey(windowId));
       const byMount = mountId === undefined ? undefined : liveMounts.get(mountId);
+      // A tab's own panel closes alone.
+      if (byMount?.inline) return disposePanelEntry(byMount);
+      const wKey = resolveWindowKey(windowId);
+      const byWindow = windowPanels.get(wKey) ?? (mountId === undefined ? tabPanel(resolveTargetTab(wKey)) : undefined);
       let ok = mountId === undefined ? await closeDockUnlocked() : true;
       for (const entry of new Set([byWindow, byMount])) {
         if (entry && !(await disposePanelEntry(entry))) ok = false;
@@ -966,7 +978,7 @@ export function createEngine(host: Host) {
   function togglePanel(windowId?: string): Promise<boolean> {
     return panelAction(async () => {
       const wKey = resolveWindowKey(windowId);
-      const existing = windowPanels.get(wKey);
+      const existing = windowPanels.get(wKey) ?? tabPanel(resolveTargetTab(wKey));
       if (panelStyle() === "dock") {
         if (nativeDock) {
           await closeDockUnlocked();
@@ -1004,18 +1016,17 @@ export function createEngine(host: Host) {
   }
 
   function isPanelOpen(windowId?: string): boolean {
-    return nativeDock !== null || (windowId ? windowPanels.has(windowId) : windowPanels.size > 0);
+    return nativeDock !== null || [...windowPanels.values()].some((entry) => !windowId || entry.windowId === windowId);
   }
 
   function syncWindowPanels(options?: { checkClosed?: boolean }): Promise<void> {
     const direct = host.activeTab();
     if (direct && isWebUrl(direct.url)) rememberWebTab(direct);
     if (windowPanels.size === 0) return Promise.resolve();
-    if (!options?.checkClosed && [...windowPanels.values()].every((entry) => entry.panelTabId)) return Promise.resolve();
+    if (!options?.checkClosed && [...windowPanels.values()].every((entry) => entry.panelTabId || entry.inline)) return Promise.resolve();
     return enqueuePanelOp(async () => {
       for (const entry of [...windowPanels.values()]) {
         if (!(await isEntryAlive(entry))) await disposePanelEntry(entry);
-        else if (entry.inline) await followTab(entry);
       }
     });
   }
@@ -1777,6 +1788,8 @@ export function createEngine(host: Host) {
     const { sidebarWidth: _width, popGeom: _geom, panelStyle: _style, lastPlace: _place, ...current } = (stored && typeof stored === "object" ? stored : {}) as Settings &
       Record<string, unknown>;
     settings = current;
+    // 0.1.31 had one such panel per window, under this name.
+    if ((settings.panel as string) === "window") settings.panel = "tab";
     try {
       canWrapPage = keepsWrappedPage((await host.ardiaVersion?.()) ?? "");
     } catch {
@@ -2081,8 +2094,7 @@ export function createEngine(host: Host) {
     return panelAction(() =>
       withSetting("sidebarSide", side, async () => {
         if (nativeDock && !(await mountDockUnlocked(side))) return false;
-        // Inline panels draw their own side, so they only need telling.
-        for (const entry of windowPanels.values()) if (entry.inline) entry.side = side;
+        // Tabs' own panels read the side when they draw, so nothing moves here.
         const wKey = resolveWindowKey(windowId);
         const existing = windowPanels.get(wKey);
         if (!existing || existing.popped || existing.side === side) return true;
@@ -2380,10 +2392,11 @@ export function createEngine(host: Host) {
     boostId: string,
     mode: "zap" | "style" | "copy",
     windowId?: string,
+    tabId?: string,
   ): Promise<{ tabId: string; host: string; reloaded: boolean }> {
     const boost = get(boostId);
     if (!boost) throw new Error("Boost not found.");
-    const tab = resolveTargetTab(windowId);
+    const tab = tabId === undefined ? resolveTargetTab(windowId) : tabById(tabId);
     if (!tab || !isWebUrl(tab.url)) throw new Error("Open the website in the active tab first.");
     if (boostsForUrl([boost], tab.url).length === 0) {
       throw new Error(`${boost.name} does not run on ${hostOf(tab.url)}. Open one of its pages first.`);
@@ -2585,8 +2598,9 @@ export function createEngine(host: Host) {
     closeStaleTabs,
     lastPanelError: () => panelError,
     resolveTargetTab,
+    tabById,
     commandTarget,
-    openWindowIds: () => [...windowPanels.keys()],
+    openWindowIds: () => [...new Set([...windowPanels.values()].map((entry) => entry.windowId))],
     popOut,
     dockBack,
     isPopped,

@@ -31,12 +31,12 @@ import {
   type TextCase,
   type Zap,
 } from "./boosts.ts";
-import { PAGE_WRAP_VERSION, PANEL_WIDTH, type PanelStyle } from "./engine.ts";
+import { PAGE_WRAP_VERSION, PANEL_WIDTH, tabPanelKey, type PanelStyle } from "./engine.ts";
 import { engine, realHost } from "./instance.ts";
 import { SLIDER_HEIGHT, SLIDER_WIDTH, clampStep, createThrottle, sliderCommands, valueFromX, type SliderSpec } from "./slider.ts";
 
 type TabLike = { id: string; windowId?: string; url: string; title: string; favicon?: string | null; loading?: boolean; active?: boolean; lastActiveAt?: number };
-type PanelProps = { mode?: "split" | "window" | "dock" | "popout" | "page"; windowId?: string; mountId?: number };
+type PanelProps = { mode?: "split" | "tab" | "dock" | "popout" | "page"; windowId?: string; tabId?: string; mountId?: number };
 type BoostChange = Partial<Boost> | ((current: Boost) => Partial<Boost> | null);
 type Status = { text: string; kind: "ok" | "error" | "info" };
 type Section = "color" | "type" | "zap" | "rules" | "css" | "js" | "settings" | "none";
@@ -68,11 +68,6 @@ function shortText(value: string, max: number): string {
 // The page-menu popover and the static panel page have no mount id to check
 // for liveness, so a new view takes over from the previous one of its kind.
 const unmountedViewCleanup = new Map<string, () => void>();
-
-// The "window" style draws a new view for each tab the window switches to, so
-// what was open in the panel is kept here, per window.
-type Place = { selectedId: string; editorOpen: boolean; openSection: Section; view: "main" | "settings" };
-const places = new Map<string, Place>();
 
 // ---------- primitives ----------
 
@@ -237,23 +232,33 @@ function Disclosure(props: { title: string; hint?: string; open: boolean; onTogg
 
 export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProps>) {
   const mode = props.mode ?? "split";
-  const windowId = typeof props.windowId === "string" && props.windowId ? props.windowId : undefined;
+  // Set when the panel belongs to one tab: it only ever shows and edits that tab.
+  const ownTabId = mode === "tab" && typeof props.tabId === "string" ? props.tabId : undefined;
+  const homeWindow = typeof props.windowId === "string" && props.windowId ? props.windowId : undefined;
+  // A tab can be dragged to another window, and its panel goes with it.
+  const windowId = (ownTabId === undefined ? undefined : engine.tabById(ownTabId)?.windowId) ?? homeWindow;
   // The dock is shared by all windows, so it has no windowId and follows the
   // active one.
   const isDock = mode === "dock";
-  const isInline = mode === "window";
+  const isInline = mode === "tab";
   const isSide = mode === "split" || isInline || isDock;
   const isPopout = mode === "popout";
   const mountId = typeof props.mountId === "number" ? props.mountId : undefined;
   const isLive = () => mountId === undefined || engine.isMountLive(mountId);
-  const watchKey = windowId ?? mode;
+  const watchKey = ownTabId === undefined ? windowId ?? mode : tabPanelKey(ownTabId);
   const [dismissed, setDismissed] = cx.useState<boolean>(false);
   const [boosts, setBoosts] = cx.useState<Boost[]>(() => engine.list());
   const boostsRef = cx.useRef<Boost[]>(boosts);
   boostsRef.current = boosts;
   // The active website for this window (falls back to the last active web tab
   // when the Boosts pane or popped-out window itself has focus).
-  const detectTab = (): TabLike | null => engine.resolveTargetTab(windowId) as TabLike | null;
+  const detectTab = (): TabLike | null =>
+    (ownTabId === undefined ? engine.resolveTargetTab(windowId) : engine.tabById(ownTabId)) as TabLike | null;
+  // The pick this panel should show. A tab's own panel ignores other tabs' picks.
+  const pendingPick = () => {
+    const pending = engine.pendingPick();
+    return pending && (ownTabId === undefined || pending.tabId === ownTabId) ? pending : null;
+  };
   const tabRenderKey = (entry: TabLike | null, currentBoosts: Boost[]): string => {
     if (!entry) return "";
     if (!isWebUrl(entry.url)) return `${entry.id}|nonweb|${entry.url}`;
@@ -278,10 +283,8 @@ export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProp
     }
     refreshZapCheck();
   };
-  const place = isInline ? places.get(watchKey) : undefined;
   const initialSelected =
     (tab && isWebUrl(tab.url) ? primaryBoostForUrl(boosts, tab.url) : null) ??
-    boosts.find((boost) => boost.id === place?.selectedId) ??
     boosts[0] ??
     null;
   const [selectedId, setSelectedId] = cx.useState<string>(initialSelected?.id ?? "");
@@ -303,11 +306,11 @@ export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProp
   const [declDraft, setDeclDraft] = cx.useState<string>("");
   const [dirDraft, setDirDraft] = cx.useState<string>(() => engine.dir());
   const [listOpen, setListOpen] = cx.useState<boolean>(false);
-  const [editorOpen, setEditorOpenState] = cx.useState<boolean>(place?.editorOpen ?? false);
+  const [editorOpen, setEditorOpenState] = cx.useState<boolean>(false);
   const editorOpenRef = cx.useRef<boolean>(editorOpen);
-  const [openSection, setOpenSectionState] = cx.useState<Section>(place?.openSection ?? "color");
+  const [openSection, setOpenSectionState] = cx.useState<Section>("color");
   const openSectionRef = cx.useRef<Section>(openSection);
-  const [view, setViewState] = cx.useState<"main" | "settings">(place?.view ?? "main");
+  const [view, setViewState] = cx.useState<"main" | "settings">("main");
   const viewRef = cx.useRef<"main" | "settings">(view);
   const [problems, setProblems] = cx.useState<string[]>(() => engine.problems());
   const problemsRef = cx.useRef<string>(JSON.stringify(problems));
@@ -345,7 +348,6 @@ export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProp
   const allOff = engine.settings().allOff === true;
   const onCount = boosts.filter((boost) => boost.enabled).length;
   watchedIdRef.current = activeWatchBoost?.id ?? null;
-  if (isInline && isLive()) places.set(watchKey, { selectedId, editorOpen, openSection, view });
   if ((isSide || isPopout) && isLive()) {
     engine.setWatchedBoost(!dismissed && watchMode ? watchedIdRef.current : null, watchKey);
   }
@@ -524,7 +526,7 @@ export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProp
     }
     const currentTab = detectTab();
     setTabIfChanged(currentTab, list);
-    const pending = engine.pendingPick();
+    const pending = pendingPick();
     setPicking(pending ? pending.mode : null);
     if (!keepSelection || !list.some((boost) => boost.id === selectedRef.current)) {
       const primary = currentTab && isWebUrl(currentTab.url) ? primaryBoostForUrl(list, currentTab.url) : null;
@@ -643,19 +645,31 @@ export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProp
         cleanupTimers();
         return;
       }
-      // Another window's panel may have switched sides.
+      // Another panel may have switched sides, been resized, or started a pick.
+      // A tab's panel takes these on while hidden, so the page is already the
+      // right width when its tab is shown.
       setSidebarSideState(engine.sidebarSide());
+      if (isInline && !resizeRef.current && panelWidthRef.current !== engine.panelWidth()) {
+        panelWidthRef.current = engine.panelWidth();
+        setPanelWidthState(panelWidthRef.current);
+      }
+      if (ownTabId !== undefined) setPicking(pendingPick()?.mode ?? null);
       if (event.kind === "updated") {
         const changedTab = event.tab;
         if (changedTab && typeof changedTab === "object") {
-          if (windowId && windowId !== "__default__" && changedTab.windowId && changedTab.windowId !== windowId) return;
+          if (ownTabId === undefined && windowId && windowId !== "__default__" && changedTab.windowId && changedTab.windowId !== windowId) return;
           if (changedTab.id && tabRef.current?.id && changedTab.id !== tabRef.current.id) return;
         }
-        setTabIfChanged(detectTab());
-        return;
+        if (ownTabId === undefined) {
+          setTabIfChanged(detectTab());
+          return;
+        }
       }
       const next = detectTab();
+      const shown = tabKeyRef.current;
       setTabIfChanged(next);
+      // A tab's panel keeps the boost picked in it until the tab's site changes.
+      if (ownTabId !== undefined && tabKeyRef.current === shown) return;
       if (next && isWebUrl(next.url)) {
         const primary = primaryBoostForUrl(engine.list(), next.url);
         if (primary && primary.id !== selectedRef.current) selectBoost(primary);
@@ -669,6 +683,8 @@ export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProp
       }
       const list = engine.list();
       refreshList(list);
+      // Made in another tab, which has its own panel to show it.
+      if (ownTabId !== undefined && !pendingPick()) return;
       if (payload.boostId && list.some((b) => b.id === payload.boostId)) {
         selectedRef.current = payload.boostId;
         setSelectedId(payload.boostId);
@@ -722,7 +738,7 @@ export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProp
     if (!boost) return;
     try {
       setPicking(mode);
-      const { reloaded } = await engine.startPick(boost.id, mode, windowId ?? tabRef.current?.windowId);
+      const { reloaded } = await engine.startPick(boost.id, mode, windowId ?? tabRef.current?.windowId, ownTabId);
       const action = mode === "zap" ? "click elements to hide them" : mode === "copy" ? "click an element to copy its styles" : "click an element to style it";
       say(`${reloaded ? "Reloading the tab — then " : "On the page, "}${action}. ↑ or right-click selects a bigger area.`, "info");
     } catch (error) {
@@ -868,6 +884,7 @@ export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProp
     setPanelWidthState(panelWidthRef.current);
     setResizing(false);
     void engine.setPanelWidth(panelWidthRef.current).catch((error) => say(errorText(error), "error"));
+    engine.notifyTabEvent({ kind: "updated" });
   };
   // Ardia does not say whether the button is still down, so a release outside
   // the window goes unseen. The next press ends the drag instead.
@@ -929,7 +946,7 @@ export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProp
           }}
         />
       ) : null}
-      {isSide ? <Btn label="Pop out" quiet onClick={() => void runPanelAction(() => engine.popOut(windowId))} /> : null}
+      {isSide ? <Btn label="Pop out" quiet onClick={() => void runPanelAction(() => engine.popOut(windowId, ownTabId))} /> : null}
       {isSide || isPopout ? <Btn label="Close" quiet onClick={() => void closeThisPanel()} /> : null}
     </div>
   );
@@ -1749,24 +1766,24 @@ export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProp
           <Segmented
             options={[
               { value: "dock", label: "Dock" },
-              ...(engine.canWrapPage() ? [{ value: "window", label: "This window only" }] : []),
+              ...(engine.canWrapPage() ? [{ value: "tab", label: "This tab only" }] : []),
               { value: "split", label: "Split pane" },
             ]}
             value={engine.panelStyle()}
             onPick={(value) => {
-              const style: PanelStyle = value === "split" || value === "window" ? value : "dock";
+              const style: PanelStyle = value === "split" || value === "tab" ? value : "dock";
               void runPanelAction(() => engine.setPanelStyle(style, windowId)).then(() => setPanelStyleState(engine.panelStyle()));
             }}
           />
           <div class="text-xs text-muted w-full">
             {engine.panelStyle() === "dock"
               ? "Boosts opens in Ardia's dock and the page is never split. The dock shows in every Ardia window and follows the one you are using."
-              : engine.panelStyle() === "window"
-                ? "Boosts opens beside the page in this window only, and stays there as you switch tabs. Drag its inner edge to resize it."
+              : engine.panelStyle() === "tab"
+                ? "Boosts opens beside the page in the current tab only. Press ⇧⌘B in another tab to open one there. Drag its inner edge to resize it."
                 : "Boosts opens as a split pane beside the page. Each Ardia window has its own panel."}
           </div>
           {engine.canWrapPage() ? null : (
-            <div class="text-xs text-muted w-full">{`A panel for one window only, without a split, needs Ardia ${PAGE_WRAP_VERSION} or later.`}</div>
+            <div class="text-xs text-muted w-full">{`A panel for one tab only, without a split, needs Ardia ${PAGE_WRAP_VERSION} or later.`}</div>
           )}
         </Card>
       </div>
