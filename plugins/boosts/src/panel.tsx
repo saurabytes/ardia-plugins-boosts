@@ -233,7 +233,7 @@ function Disclosure(props: { title: string; hint?: string; open: boolean; onTogg
 export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProps>) {
   const mode = props.mode ?? "split";
   // Set when the panel belongs to one tab: it only ever shows and edits that tab.
-  const ownTabId = mode === "tab" && typeof props.tabId === "string" ? props.tabId : undefined;
+  const ownTabId = (mode === "tab" || mode === "popout") && typeof props.tabId === "string" ? props.tabId : undefined;
   const homeWindow = typeof props.windowId === "string" && props.windowId ? props.windowId : undefined;
   // A tab can be dragged to another window, and its panel goes with it.
   const windowId = (ownTabId === undefined ? undefined : engine.tabById(ownTabId)?.windowId) ?? homeWindow;
@@ -930,7 +930,7 @@ export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProp
   const placeControls = (
     <div class="flex flex-row items-center shrink-0">
       {isPopout ? (
-        <Btn label="Dock" quiet onClick={() => void runPanelAction(() => engine.dockBack(windowId))} />
+        <Btn label="Dock" quiet onClick={() => void runPanelAction(() => engine.dockBack(windowId, ownTabId))} />
       ) : null}
       {isSide ? (
         <Btn

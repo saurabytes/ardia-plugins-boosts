@@ -306,6 +306,8 @@ export function createEngine(host: Host) {
     // Drawn around the page of targetTabId, for that tab only, instead of in a
     // tab of its own.
     inline?: boolean;
+    // Belongs to targetTabId alone, drawn in it or popped out of it.
+    ownTab?: boolean;
     // Whether Ardia has ever reported this tab / window. A pop-out that was
     // never reported cannot be declared closed just because it is not listed.
     tabSeen: boolean;
@@ -430,9 +432,18 @@ export function createEngine(host: Host) {
     return windowKeyOf(resolveTargetTab());
   }
 
+  // The focused pop-out, when it belongs to one tab.
+  function focusedTabPopout(): WindowPanel | undefined {
+    const direct = host.activeTab();
+    if (!direct || !isBoostsPageUrl(direct.url)) return undefined;
+    return [...windowPanels.values()].find((entry) => entry.ownTab && entry.panelTabId === direct.id);
+  }
+
   // What a keyboard or menu command should act on, including when the Boosts
   // pane or pop-out itself has focus.
   function commandTarget(): TabLike | null {
+    const popout = focusedTabPopout();
+    if (popout) return tabById(popout.targetTabId);
     return resolveTargetTab(resolveWindowKey());
   }
 
@@ -442,7 +453,7 @@ export function createEngine(host: Host) {
   }
 
   function panelKey(entry: WindowPanel): string {
-    return entry.inline ? tabPanelKey(entry.targetTabId) : entry.windowId;
+    return entry.ownTab ? tabPanelKey(entry.targetTabId) : entry.windowId;
   }
 
   function tabPanel(tab: TabLike | null): WindowPanel | undefined {
@@ -483,11 +494,12 @@ export function createEngine(host: Host) {
   // counts as closed once something that used to report it stops doing so.
   async function isEntryAlive(entry: WindowPanel): Promise<boolean> {
     const tabs = host.listTabs();
-    if (entry.inline) {
+    if (entry.ownTab) {
       const tab = tabs.find((t) => t.id === entry.targetTabId);
+      if (!tab) return false;
       // The tab may have been dragged to another window.
-      if (tab) entry.windowId = windowKeyOf(tab);
-      return tab !== undefined;
+      entry.windowId = windowKeyOf(tab);
+      if (entry.inline) return true;
     }
     if (!entry.panelTabId) {
       entry.panelTabId = tabs.find((t) => t.url.toLowerCase() === entry.pageUrl.toLowerCase())?.id ?? "";
@@ -605,6 +617,7 @@ export function createEngine(host: Host) {
   async function registerPanelPage(
     kind: "split" | "popout",
     wKey: string,
+    ownTabId?: string,
   ): Promise<{ mountId: number; pageUrl: string; slotHandle: number }> {
     const mountId = ++nextMountId;
     const pageKey = `boosts/${kind === "split" ? "panel" : "popout"}-${sessionId}-${mountId}`;
@@ -616,7 +629,7 @@ export function createEngine(host: Host) {
         mode: "replace",
         view: "src/panel.tsx",
         export: "default",
-        props: { mode: kind, windowId: wKey, mountId },
+        props: { mode: kind, windowId: wKey, mountId, ...(ownTabId === undefined ? {} : { tabId: ownTabId }) },
       });
       return { mountId, pageUrl: `ardia://plugin/${pageKey}`, slotHandle };
     } catch (error) {
@@ -630,8 +643,9 @@ export function createEngine(host: Host) {
   // coming back to it never changes the page's width.
   async function openTabPanelUnlocked(wKey: string, targetTab: TabLike, side: "left" | "right"): Promise<boolean> {
     if (!canWrapPage) return failPanel(`This panel style needs Ardia ${PAGE_WRAP_VERSION} or later.`);
-    const replaced = windowPanels.get(wKey);
-    if (tabPanel(targetTab)) return replaced ? disposePanelEntry(replaced) : true;
+    const own = tabPanel(targetTab);
+    const inWindow = windowPanels.get(wKey);
+    if (own?.inline) return inWindow ? disposePanelEntry(inWindow) : true;
     const mountId = ++nextMountId;
     openingMounts.add(mountId);
     let entry: WindowPanel;
@@ -654,6 +668,7 @@ export function createEngine(host: Host) {
         side,
         popped: false,
         inline: true,
+        ownTab: true,
         tabSeen: false,
         windowSeen: false,
       };
@@ -663,7 +678,9 @@ export function createEngine(host: Host) {
     } finally {
       openingMounts.delete(mountId);
     }
-    return replaced ? finishReplacing(replaced, entry) : true;
+    // Pop-outs this one takes over from.
+    for (const old of [own, inWindow]) if (old && !(await finishReplacing(old, entry))) return false;
+    return true;
   }
 
   // The other panels are Ardia pages of their own: a split pane beside the tab,
@@ -738,8 +755,10 @@ export function createEngine(host: Host) {
     return replaced ? finishReplacing(replaced, entry) : true;
   }
 
-  async function openPopoutUnlocked(wKey: string, targetTab: TabLike | null): Promise<boolean> {
-    const existing = windowPanels.get(wKey);
+  // With ownTab the window stays with that tab. Otherwise it follows the active
+  // tab of the window it came from.
+  async function openPopoutUnlocked(wKey: string, targetTab: TabLike | null, ownTab = false): Promise<boolean> {
+    const existing = ownTab ? tabPanel(targetTab) : windowPanels.get(wKey);
     const alive = existing ? await isEntryAlive(existing) : false;
     if (existing && alive && existing.popped) {
       try {
@@ -757,7 +776,7 @@ export function createEngine(host: Host) {
 
     let page: Awaited<ReturnType<typeof registerPanelPage>>;
     try {
-      page = await registerPanelPage("popout", wKey);
+      page = await registerPanelPage("popout", wKey, ownTab ? targetTab?.id : undefined);
     } catch (error) {
       return failPanel("Could not open the Boosts window.", error);
     }
@@ -773,6 +792,7 @@ export function createEngine(host: Host) {
         targetTabId: targetTab?.id ?? "",
         side: sidebarSide(),
         popped: true,
+        ownTab,
         tabSeen: false,
         windowSeen: false,
       };
@@ -905,41 +925,67 @@ export function createEngine(host: Host) {
   }
 
   // Puts the panel in its place beside the page, whatever the style.
-  function dockUnlocked(windowId?: string): Promise<boolean> {
-    return panelStyle() === "dock" ? openDockUnlocked() : besideUnlocked(windowId);
+  function dockUnlocked(windowId?: string, tabId?: string): Promise<boolean> {
+    return panelStyle() === "dock" ? openDockUnlocked() : besideUnlocked(windowId, tabId);
   }
 
   // Opens a panel for the current tab only, or this window's split pane.
-  function besideUnlocked(windowId?: string): Promise<boolean> {
-    const targetTab = resolveTargetTab(windowId);
-    if (!targetTab) return Promise.resolve(failPanel("Open a tab in this window first, then open Boosts."));
-    const wKey = windowId && windowId.trim() ? windowId : windowKeyOf(targetTab);
-    return (panelStyle() === "tab" ? openTabPanelUnlocked : openSplitPanelUnlocked)(wKey, targetTab, sidebarSide());
+  // With a tabId it opens for that tab, active or not.
+  async function besideUnlocked(windowId?: string, tabId?: string): Promise<boolean> {
+    const targetTab = tabId === undefined ? resolveTargetTab(windowId) : tabById(tabId);
+    if (!targetTab) return failPanel("Open a tab in this window first, then open Boosts.");
+    const wKey = tabId === undefined && windowId && windowId.trim() ? windowId : windowKeyOf(targetTab);
+    if (panelStyle() === "tab") return openTabPanelUnlocked(wKey, targetTab, sidebarSide());
+    if (!(await openSplitPanelUnlocked(wKey, targetTab, sidebarSide()))) return false;
+    // A pop-out left from the "tab" style has now been replaced.
+    const own = tabPanel(targetTab);
+    const next = windowPanels.get(wKey);
+    return own && next ? finishReplacing(own, next) : true;
   }
 
   // Makes sure a panel is showing. A pop-out already does that job, so it is
   // left where it is; dockBack() is the way to dock it.
-  function openPanel(windowId?: string): Promise<boolean> {
+  function openPanel(windowId?: string, tabId?: string): Promise<boolean> {
     return panelAction(async () => {
       if (nativeDock) return true;
-      const existing = windowPanels.get(resolveWindowKey(windowId));
-      if (existing?.popped && (await isEntryAlive(existing))) return true;
-      return dockUnlocked(windowId);
+      const wKey = resolveWindowKey(windowId);
+      const targetTab = tabId === undefined ? resolveTargetTab(wKey) : tabById(tabId);
+      for (const existing of [windowPanels.get(wKey), tabPanel(targetTab)]) {
+        if (existing?.popped && (await isEntryAlive(existing))) return true;
+      }
+      return dockUnlocked(windowId, targetTab ? tabId : undefined);
     });
   }
 
-  function dockBack(windowId?: string): Promise<boolean> {
-    return panelAction(() => dockUnlocked(windowId));
+  // With a tabId, puts that tab's pop-out back in it and shows the tab.
+  function dockBack(windowId?: string, tabId?: string): Promise<boolean> {
+    return panelAction(async () => {
+      if (!(await dockUnlocked(windowId, tabId))) return false;
+      if (tabId !== undefined) await showTab(tabId);
+      return true;
+    });
   }
 
-  // With a tabId, the pop-out takes the place of that tab's own panel.
+  async function showTab(tabId: string): Promise<void> {
+    if (tabById(tabId)?.active) return;
+    try {
+      await host.focusTab?.(tabId);
+    } catch {
+      // The tab stays in the background.
+    }
+  }
+
+  // With a tabId, the pop-out takes the place of that tab's own panel and stays
+  // with the tab.
   function popOut(windowId?: string, tabId?: string): Promise<boolean> {
     return panelAction(async () => {
-      const targetTab = tabId === undefined ? resolveTargetTab(windowId) : tabById(tabId);
+      if (tabId !== undefined) {
+        const tab = tabById(tabId);
+        return tab ? openPopoutUnlocked(windowKeyOf(tab), tab, true) : failPanel("That tab is closed.");
+      }
+      const targetTab = resolveTargetTab(windowId);
       const wKey = windowId && windowId.trim() ? windowId : windowKeyOf(targetTab);
-      if (!(await replaceDock(wKey, () => openPopoutUnlocked(wKey, targetTab)))) return false;
-      const own = tabPanel(targetTab);
-      return own ? disposePanelEntry(own) : true;
+      return replaceDock(wKey, () => openPopoutUnlocked(wKey, targetTab));
     });
   }
 
@@ -961,7 +1007,7 @@ export function createEngine(host: Host) {
       }
       const byMount = mountId === undefined ? undefined : liveMounts.get(mountId);
       // A tab's own panel closes alone.
-      if (byMount?.inline) return disposePanelEntry(byMount);
+      if (byMount?.ownTab) return disposePanelEntry(byMount);
       const wKey = resolveWindowKey(windowId);
       const byWindow = windowPanels.get(wKey) ?? (mountId === undefined ? tabPanel(resolveTargetTab(wKey)) : undefined);
       let ok = mountId === undefined ? await closeDockUnlocked() : true;
@@ -978,7 +1024,8 @@ export function createEngine(host: Host) {
   function togglePanel(windowId?: string): Promise<boolean> {
     return panelAction(async () => {
       const wKey = resolveWindowKey(windowId);
-      const existing = windowPanels.get(wKey) ?? tabPanel(resolveTargetTab(wKey));
+      const existing =
+        (windowId ? undefined : focusedTabPopout()) ?? windowPanels.get(wKey) ?? tabPanel(resolveTargetTab(wKey));
       if (panelStyle() === "dock") {
         if (nativeDock) {
           await closeDockUnlocked();
@@ -991,9 +1038,11 @@ export function createEngine(host: Host) {
         return openDockUnlocked();
       }
       if (existing && (await isEntryAlive(existing))) {
-        const targetTab = resolveTargetTab(wKey);
+        const targetTab = existing.ownTab ? tabById(existing.targetTabId) : resolveTargetTab(wKey);
         if (existing.popped) {
-          if (targetTab) await besideUnlocked(wKey);
+          if (existing.ownTab) {
+            if (await besideUnlocked(wKey, existing.targetTabId)) await showTab(existing.targetTabId);
+          } else if (targetTab) await besideUnlocked(wKey);
           else await disposePanelEntry(existing);
           return false;
         }
@@ -1009,7 +1058,7 @@ export function createEngine(host: Host) {
   }
 
   function isPopped(windowId?: string): boolean {
-    if (windowId) return windowPanels.get(windowId)?.popped === true;
+    if (windowId) return [...windowPanels.values()].some((entry) => entry.popped && entry.windowId === windowId);
     const active = windowPanels.get(resolveWindowKey());
     if (active) return active.popped;
     return [...windowPanels.values()].some((entry) => entry.popped);
@@ -2422,6 +2471,9 @@ export function createEngine(host: Host) {
       pickExpireTimer = null;
       endPick();
     }, PICK_TIMEOUT_MS);
+    // Picking happens on the page, so a pop-out's tab has to be showing.
+    if (tabId !== undefined && !tab.active) await showTab(tabId);
+    if (pick !== current) return started;
     // A resident script covering the boost needs no registration of its own,
     // and adding then removing one would cut every resident off.
     const resident = boost.matches.every((pattern) => residentChunks.some((chunk) => chunk?.includes(pattern)));

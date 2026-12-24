@@ -42,8 +42,8 @@ async function reportPanelError(): Promise<void> {
   if (problem) await notify("Boosts", problem);
 }
 
-async function showPanel(windowId?: string): Promise<void> {
-  if (!(await engine.openPanel(windowId))) await reportPanelError();
+async function showPanel(windowId?: string, tabId?: string): Promise<void> {
+  if (!(await engine.openPanel(windowId, tabId))) await reportPanelError();
 }
 
 async function beginPick(mode: "zap" | "style"): Promise<void> {
@@ -53,8 +53,8 @@ async function beginPick(mode: "zap" | "style"): Promise<void> {
     await notify("Boosts", "Open a website first, then zap or style an element.");
     return;
   }
-  const started = await engine.startPick(boost.id, mode, tab?.windowId);
-  await showPanel(tab?.windowId);
+  const started = await engine.startPick(boost.id, mode, tab?.windowId, tab?.id);
+  await showPanel(tab?.windowId, tab?.id);
   const where = started.reloaded ? `Reloading ${started.host}` : `On ${started.host}`;
   await notify(
     mode === "zap" ? "Zap mode" : "Style an element",
@@ -102,7 +102,7 @@ async function handleCommand(id: string): Promise<void> {
         await notify("Boosts", "Open a website first, then create a Boost for it.");
         return;
       }
-      await showPanel(tab?.windowId);
+      await showPanel(tab?.windowId, tab?.id);
       await notify("Boosts", `${boost.name} is ready to customize in the Boosts panel.`);
     }
   } catch (error) {
@@ -122,7 +122,9 @@ interface PickedPayload {
 
 async function handlePicked(payload: PickedPayload): Promise<void> {
   const pending = engine.pendingPick();
-  const windowId = pending?.windowId ?? engine.commandTarget()?.windowId;
+  const target = pending ? null : engine.commandTarget();
+  const windowId = pending?.windowId ?? target?.windowId;
+  const tabId = pending?.tabId ?? target?.id;
   const boostId = pending?.boostId ?? (await boostForTarget(false))?.id;
   if (!boostId) return;
   try {
@@ -164,7 +166,7 @@ async function handlePicked(payload: PickedPayload): Promise<void> {
       engine.notifyPickApplied({ mode: "copy", boostId, ruleIndex });
       broadcast(TOPIC_PICK_APPLIED, { mode: payload.mode, boostId });
       engine.stopPick();
-      await showPanel(windowId);
+      await showPanel(windowId, tabId);
       await notify("Styles copied", "The element's styles are in its CSS rule — edit the declarations to override them.");
       return;
     }
@@ -187,7 +189,7 @@ async function handlePicked(payload: PickedPayload): Promise<void> {
       engine.notifyPickApplied({ mode: "style", boostId, ruleIndex });
       broadcast(TOPIC_PICK_APPLIED, { mode: payload.mode, boostId });
       engine.stopPick();
-      await showPanel(windowId);
+      await showPanel(windowId, tabId);
       await notify("CSS rule added", "Style that element in the Boosts panel.");
     }
   } catch (error) {

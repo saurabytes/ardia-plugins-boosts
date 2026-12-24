@@ -2063,10 +2063,68 @@ test("a tab's panel picks and pops out for its own tab, not the active one", asy
   assert.equal(await engine.popOut("win-1", "tab-1"), true);
   assert.equal(engine.isPopped("win-1"), true);
   assert.deepEqual(mounts().filter((mount) => mount.startsWith("content")), ["content.root:wrap:tab-2"]);
+  const props = [...fake.slots.values()].find((slot) => slot.slot === "page.root")!.props as { mode: string; tabId: string };
+  assert.deepEqual([props.mode, props.tabId], ["popout", "tab-1"]);
+  // Commands from the focused pop-out act on its tab.
+  assert.equal(engine.commandTarget()?.id, "tab-1");
   // Docking puts it back in the tab it came from.
-  assert.equal(await engine.dockBack("win-1"), true);
+  assert.equal(await engine.dockBack("win-1", "tab-1"), true);
   assert.equal(engine.isPopped("win-1"), false);
   assert.deepEqual(mounts(), ["content.root:wrap:tab-2", "content.root:wrap:tab-1"]);
+});
+
+test("a tab's pop-out stays with its tab and leaves the others free", async () => {
+  const { fake, mounts, show } = wrapHost();
+  const engine = createEngine(fake.host);
+  await engine.init();
+  const boost = await engine.newBoostForUrl("https://www.wikipedia.org/");
+  await engine.openPanel("win-1");
+  assert.equal(await engine.popOut("win-1", "tab-1"), true);
+  assert.deepEqual(mounts().filter((mount) => mount.startsWith("content")), []);
+
+  // Another tab opens its own panel, or its own pop-out, next to it.
+  await show(engine, "tab-2");
+  assert.equal(await engine.togglePanel("win-1"), true);
+  assert.equal(await engine.popOut("win-1", "tab-2"), true);
+  assert.equal(fake.openedWindows.length, 2);
+  assert.equal(fake.slots.size, 2);
+
+  // Opening for a tab that is already popped out adds nothing.
+  assert.equal(await engine.openPanel("win-1", "tab-1"), true);
+  assert.equal(fake.slots.size, 2);
+
+  // A pick from it shows its tab first.
+  await engine.startPick(boost.id, "zap", "win-1", "tab-1");
+  assert.equal(fake.focusedTabs.at(-1), "tab-1");
+  engine.endPick();
+
+  // The shortcut in its tab docks it there.
+  await show(engine, "tab-1");
+  assert.equal(await engine.togglePanel("win-1"), false);
+  assert.deepEqual(mounts().filter((mount) => mount.startsWith("content")), ["content.root:wrap:tab-1"]);
+  assert.equal(fake.slots.size, 2);
+
+  // Closing a tab closes its pop-out.
+  await fake.host.closeTab!("tab-2");
+  await engine.syncWindowPanels({ checkClosed: true });
+  assert.deepEqual(mounts(), ["content.root:wrap:tab-1"]);
+  assert.equal(engine.isPopped(), false);
+});
+
+test("a tab's pop-out docks into whichever style is set by then", async () => {
+  for (const style of ["dock", "split"] as const) {
+    const { fake, mounts } = wrapHost();
+    const engine = createEngine(fake.host);
+    await engine.init();
+    await engine.openPanel("win-1");
+    await engine.popOut("win-1", "tab-1");
+    assert.equal(await engine.setPanelStyle(style, "win-1"), true);
+    assert.equal(engine.isPopped("win-1"), true);
+    assert.equal(await engine.dockBack("win-1", "tab-1"), true);
+    assert.equal(engine.isPopped(), false);
+    assert.equal(style === "dock" ? fake.docks.size : fake.splits.size, 1);
+    assert.equal(mounts().length, style === "dock" ? 0 : 1);
+  }
 });
 
 test("a panel that cannot open in a tab leaves the others alone", async () => {
@@ -2112,10 +2170,10 @@ test("the panel moves between the tab style and every other place", async () => 
   assert.equal(fake.docks.size, 0);
   assert.deepEqual(mounts(), ["content.root:wrap:tab-1"]);
 
-  assert.equal(await engine.popOut("win-1"), true);
+  assert.equal(await engine.popOut("win-1", "tab-1"), true);
   assert.equal(engine.isPopped("win-1"), true);
   assert.equal(fake.slots.size, 1);
-  assert.equal(await engine.dockBack("win-1"), true);
+  assert.equal(await engine.dockBack("win-1", "tab-1"), true);
   assert.equal(engine.isPopped("win-1"), false);
   assert.deepEqual(mounts(), ["content.root:wrap:tab-1"]);
 });
