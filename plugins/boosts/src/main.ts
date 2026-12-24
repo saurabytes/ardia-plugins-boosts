@@ -193,6 +193,9 @@ async function handlePicked(payload: PickedPayload): Promise<void> {
       await notify("CSS rule added", "Style that element in the Boosts panel.");
     }
   } catch (error) {
+    // The page stops picking once a style or copy pick is made, so end it here
+    // too. Zapping goes on after a failed save.
+    if (pending && pending.mode !== "zap" && engine.pendingPick() === pending) engine.endPick();
     broadcast(TOPIC_PICK_FAILED, { message: errorText(error) });
     await notify("Boosts", errorText(error));
   }
