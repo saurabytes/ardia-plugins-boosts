@@ -1772,7 +1772,7 @@ export default function BoostsPanel(props: PanelProps, cx: ViewContext<PanelProp
             value={engine.panelStyle()}
             onPick={(value) => {
               const style: PanelStyle = value === "split" || value === "tab" ? value : "dock";
-              void runPanelAction(() => engine.setPanelStyle(style, windowId)).then(() => setPanelStyleState(engine.panelStyle()));
+              void runPanelAction(() => engine.setPanelStyle(style, windowId, ownTabId)).then(() => setPanelStyleState(engine.panelStyle()));
             }}
           />
           <div class="text-xs text-muted w-full">

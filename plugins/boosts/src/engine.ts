@@ -896,15 +896,16 @@ export function createEngine(host: Host) {
 
   // Changes how the panel opens and moves the one in this window to match.
   // The old style stays if that move fails.
-  function setPanelStyle(style: PanelStyle, windowId?: string): Promise<boolean> {
+  // With a tabId, that tab's panel moves, active or not.
+  function setPanelStyle(style: PanelStyle, windowId?: string, tabId?: string): Promise<boolean> {
     return panelAction(async () => {
       if (style === panelStyle()) return true;
       const wKey = resolveWindowKey(windowId);
       const moved = await withSetting("panel", style, async () => {
         if (style === "tab" && !canWrapPage) return failPanel(`This panel style needs Ardia ${PAGE_WRAP_VERSION} or later.`);
         if (style !== "dock" && nativeDock) return replaceDock(wKey, () => besideUnlocked(wKey));
-        const here = windowPanels.get(wKey) ?? tabPanel(resolveTargetTab(wKey));
-        return !here || here.popped || dockUnlocked(wKey);
+        const here = windowPanels.get(wKey) ?? tabPanel(tabId === undefined ? resolveTargetTab(wKey) : tabById(tabId));
+        return !here || here.popped || dockUnlocked(wKey, here.ownTab ? tabId : undefined);
       });
       if (!moved) return false;
       let ok = true;
