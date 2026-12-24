@@ -2178,6 +2178,22 @@ test("the panel moves between the tab style and every other place", async () => 
   assert.deepEqual(mounts(), ["content.root:wrap:tab-1"]);
 });
 
+test("changing the style from a tab that is not active moves that tab's panel", async () => {
+  for (const style of ["split", "dock"] as const) {
+    const { fake, mounts, show } = wrapHost();
+    const engine = createEngine(fake.host);
+    await engine.init();
+    await engine.openPanel("win-1");
+    assert.deepEqual(mounts(), ["content.root:wrap:tab-1"]);
+    await show(engine, "tab-2");
+
+    assert.equal(await engine.setPanelStyle(style, "win-1", "tab-1"), true);
+    assert.equal(engine.panelStyle(), style);
+    assert.deepEqual(mounts().filter((mount) => mount.startsWith("content.root")), []);
+    assert.equal(style === "dock" ? fake.docks.size : fake.splits.size, 1);
+  }
+});
+
 test("an older Ardia falls back to the dock and refuses the tab style", async () => {
   for (const version of ["0.2.53-nightly.7", ""]) {
     const { fake, mounts } = wrapHost(version);
