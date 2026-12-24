@@ -1,6 +1,6 @@
 // Boosts core logic: types, match patterns, CSS generation, validation.
 // Pure functions only — no Ardia host imports — so this file is unit-testable
-// with `node --test` and shared by the plugin runtime and the dock panel.
+// with `node --test` and shared by the plugin runtime and the panel.
 
 export type RunAt = "document_start" | "document_end" | "document_idle";
 export type World = "ISOLATED" | "MAIN";
@@ -62,7 +62,7 @@ export const LIMITS = {
   MAX_MATCHES: 8,
   MAX_ZAPS: 64,
   MAX_RULES: 32,
-  MAX_DECLARATIONS: 24,
+  MAX_DECLARATIONS: 48,
   MAX_CODE_CHARS: 60000,
   MAX_NAME_CHARS: 80,
 } as const;
@@ -324,7 +324,7 @@ export function upsertDeclaration(list: string[], declaration: string): string[]
   const property = declarationProperty(normalized);
   const next = list.filter((entry) => declarationProperty(entry) !== property);
   next.push(normalized);
-  return next.slice(0, LIMITS.MAX_DECLARATIONS);
+  return next.length > LIMITS.MAX_DECLARATIONS ? next.slice(next.length - LIMITS.MAX_DECLARATIONS) : next;
 }
 
 export function fontSizeDeclaration(list: string[], deltaPercent: number): string {
@@ -361,6 +361,27 @@ function validHex(value: unknown): value is string {
 
 // ---------- CSS / JS generation ----------
 
+// Some sites (Tailwind's "important" build is one) mark their own rules
+// !important inside a cascade layer, which beats !important outside any layer.
+// Between layers the one declared first wins, so zaps and element rules go in
+// their own layers and this script declares both ahead of the page's
+// stylesheets, zaps first. The empty style stays when Ardia swaps the boost's
+// own style, which keeps the order.
+export const ZAP_LAYER = "ardia-boosts-zap";
+export const RULES_LAYER = "ardia-boosts-rules";
+export const LAYER_CODE = `(() => {
+  var root = document.documentElement;
+  if (!root || document.querySelector("style[data-boosts-layer]")) return;
+  var style = document.createElement("style");
+  style.setAttribute("data-boosts-layer", "");
+  style.textContent = "@layer ${ZAP_LAYER}, ${RULES_LAYER};";
+  root.insertBefore(style, root.firstChild);
+})();`;
+
+export function zapSelector(zap: Zap): string {
+  return zap.useRelated && zap.relatedSelector ? zap.relatedSelector : zap.selector;
+}
+
 export function generateCss(boost: Boost): string {
   const parts: string[] = [];
 
@@ -376,7 +397,10 @@ export function generateCss(boost: Boost): string {
   // --arc-palette-* variables, and migrated Arc Boost CSS references them.
   // Define aliases derived from the boost tint (neutral defaults without
   // one) so that CSS resolves instead of silently doing nothing.
-  if (boost.tint || /--arc-/.test(boost.css)) {
+  const usesArcVar =
+    /--arc-/.test(boost.css) ||
+    boost.rules.some((rule) => rule.declarations.some((decl) => /--arc-/.test(decl)));
+  if (boost.tint || usesArcVar) {
     const arcBase = boost.tint ?? "#ffffff";
     const arcText = readableTextOn(arcBase);
     parts.push(
@@ -414,7 +438,7 @@ export function generateCss(boost: Boost): string {
     if (boost.hue !== 0) counter.push(`hue-rotate(${-boost.hue}deg)`);
     if (counter.length > 0) {
       parts.push(
-        `img, video, canvas, picture, svg, iframe, embed, object {\n  filter: ${counter.join(" ")} !important;\n}`,
+        `img, video, canvas, svg:not(svg svg), iframe, embed, object {\n  filter: ${counter.join(" ")} !important;\n}`,
       );
     }
   }
@@ -435,17 +459,22 @@ export function generateCss(boost: Boost): string {
   }
 
   for (const zap of boost.zaps) {
-    const selector = zap.useRelated && zap.relatedSelector ? zap.relatedSelector : zap.selector;
+    const selector = zapSelector(zap);
     if (validSelector(selector)) {
-      parts.push(`${selector} {\n  display: none !important;\n}`);
+      parts.push(`@layer ${ZAP_LAYER} {\n${selector} {\n  display: none !important;\n}\n}`);
     }
   }
 
   for (const rule of boost.rules) {
     if (!validSelector(rule.selector) || rule.declarations.length === 0) continue;
     const declarations = rule.declarations.filter(validDeclaration).map(normalizeDeclaration);
-    if (declarations.length === 0) continue;
-    parts.push(`${rule.selector} {\n${declarations.map((entry) => `  ${entry}`).join("\n")}\n}`);
+    const block = (list: string[]) => `${rule.selector} {\n${list.map((entry) => `  ${entry}`).join("\n")}\n}`;
+    // Only !important gains from a layer; a plain declaration inside one would
+    // lose to every unlayered rule on the site.
+    const important = declarations.filter((entry) => /!\s*important\s*;$/i.test(entry));
+    const plain = declarations.filter((entry) => !important.includes(entry));
+    if (important.length > 0) parts.push(`@layer ${RULES_LAYER} {\n${block(important)}\n}`);
+    if (plain.length > 0) parts.push(block(plain));
   }
 
   const custom = boost.css.trim();
@@ -525,11 +554,24 @@ export function applyPreset(css: string, presetId: string): string {
 export function removePreset(css: string, presetId: string): string {
   const preset = CSS_PRESETS.find((entry) => entry.id === presetId);
   if (!preset) return css;
-  return css
-    .replace(preset.css, "")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim()
-    .concat(css.trim() ? "\n" : "");
+  let next: string;
+  if (css.includes(preset.css)) {
+    next = css.replace(preset.css, "");
+  } else {
+    const marker = presetMarker(presetId);
+    const start = css.indexOf(marker);
+    if (start < 0) return css;
+    const afterMarker = start + marker.length;
+    const nextPreset = css.indexOf("/* preset:", afterMarker);
+    const nextBlank = css.indexOf("\n\n", afterMarker);
+    let end = css.length;
+    if (nextPreset >= 0 && nextBlank >= 0) end = Math.min(nextPreset, nextBlank);
+    else if (nextPreset >= 0) end = nextPreset;
+    else if (nextBlank >= 0) end = nextBlank;
+    next = css.slice(0, start) + css.slice(end);
+  }
+  const cleaned = next.replace(/\n{3,}/g, "\n\n").trim();
+  return cleaned ? `${cleaned}\n` : "";
 }
 
 // ---------- shuffle (Arc's dice) ----------
@@ -660,8 +702,8 @@ export function sanitizeBoost(raw: unknown, css: string, js: string, fallbackId:
     js: js.slice(0, LIMITS.MAX_CODE_CHARS),
     runAt,
     world: data.world === "MAIN" ? "MAIN" : "ISOLATED",
-    createdAt: clampInt(data.createdAt, 0, Number.MAX_SAFE_INTEGER, Date.now()),
-    updatedAt: clampInt(data.updatedAt, 0, Number.MAX_SAFE_INTEGER, Date.now()),
+    createdAt: clampInt(data.createdAt, 0, Number.MAX_SAFE_INTEGER, 0),
+    updatedAt: clampInt(data.updatedAt, 0, Number.MAX_SAFE_INTEGER, 0),
   };
 }
 
@@ -712,62 +754,4 @@ export function exampleBoosts(now: number): Boost[] {
     updatedAt: now,
   });
   return [wikipedia, youtube];
-}
-
-// ---------- Arc import ----------
-
-export function convertArcPattern(pattern: string): string | null {
-  const value = pattern.trim();
-  if (value === "<all_urls>") return "*://*/*";
-  if (validatePattern(value).ok) return value;
-  const withPath = `${value.replace(/\/$/, "")}/*`;
-  return validatePattern(withPath).ok ? withPath : null;
-}
-
-export function arcImportBoost(
-  manifest: unknown,
-  files: Record<string, string>,
-  taken: ReadonlySet<string>,
-  suffix: string,
-  now: number,
-): Boost | null {
-  if (!manifest || typeof manifest !== "object") return null;
-  const data = manifest as Record<string, unknown>;
-  const scripts = Array.isArray(data.content_scripts) ? data.content_scripts : [];
-  const matches: string[] = [];
-  const cssParts: string[] = [];
-  const jsParts: string[] = [];
-  for (const entry of scripts) {
-    if (!entry || typeof entry !== "object") continue;
-    const script = entry as Record<string, unknown>;
-    if (Array.isArray(script.matches)) {
-      for (const pattern of script.matches) {
-        if (typeof pattern !== "string") continue;
-        const converted = convertArcPattern(pattern);
-        if (converted && !matches.includes(converted)) matches.push(converted);
-      }
-    }
-    if (Array.isArray(script.css)) {
-      for (const file of script.css) {
-        if (typeof file === "string" && files[file]) cssParts.push(files[file]);
-      }
-    }
-    if (Array.isArray(script.js)) {
-      for (const file of script.js) {
-        if (typeof file === "string" && files[file]) jsParts.push(files[file]);
-      }
-    }
-  }
-  if (matches.length === 0) return null;
-  const name = asString(data.name, "Imported Boost").trim().slice(0, LIMITS.MAX_NAME_CHARS) || "Imported Boost";
-  return defaultBoost({
-    id: makeBoostId(name, taken, suffix),
-    name,
-    matches: matches.slice(0, LIMITS.MAX_MATCHES),
-    enabled: true,
-    css: cssParts.join("\n\n").slice(0, LIMITS.MAX_CODE_CHARS),
-    js: jsParts.join("\n\n").slice(0, LIMITS.MAX_CODE_CHARS),
-    createdAt: now,
-    updatedAt: now,
-  });
 }
